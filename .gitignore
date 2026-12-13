@@ -1,0 +1,9 @@
+node_modules/
+cursor-trial/
+.env
+.env.*
+*.log
+*.bak
+.only-decide/
+.codex/
+.dsh/

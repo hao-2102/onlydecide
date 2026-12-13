@@ -1,0 +1,33 @@
+{
+  "name": "dsh-only-decide",
+  "version": "0.1.0",
+  "description": "Only Decide · 委派工作台",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test.mjs workflow.test.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "29.1.1"
+  },
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-workspace-files",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  }
+}
