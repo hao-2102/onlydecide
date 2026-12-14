@@ -129,7 +129,7 @@ function start(test, existing = []) {
     $(s).click();
     await flush();
   };
-  const finish = async (answer, kind = "success") => {
+  const finish = async (answer, kind = "success", tool = "") => {
     const events =
       state().engine === "codex"
         ? [
@@ -138,6 +138,7 @@ function start(test, existing = []) {
           ]
         : [
             ["turn/start"],
+            ...(tool ? [["tool/call", { name: tool }], ["tool/result", {}]] : []),
             [
               "assistant/message",
               { message: { content: [{ type: "text", text: answer }] } },
@@ -151,6 +152,125 @@ function start(test, existing = []) {
   };
   return { click, $, state, finish, files, opened, requests, reviews, judgments };
 }
+
+function chooseEngine($, id) {
+  const engine = $("#engine");
+  engine.value = id;
+  engine.dispatchEvent(new engine.ownerDocument.defaultView.Event("change", { bubbles: true }));
+}
+test("WorkBuddy uses an explicit project, keeps its thread and rejects stale answers", async (t) => {
+  const { click, $, state, finish, requests, reviews } = start(t);
+  await click("#entry");
+  $("#task").value = "计算总数";
+  chooseEngine($, "workbuddy");
+  assert.ok($("#auto").disabled && $("#judge").disabled && $("#images").hidden);
+  assert.ok($("#useProject").parentElement.hidden);
+  await click("#send");
+  assert.match($("#err").textContent, /目录/);
+  assert.equal(requests.length, 0);
+  $("#cwd").value = "D:\\测试 项目";
+  await click("#send");
+  const { tag, receipt } = state().desktopRuns.workbuddy;
+  assert.ok(requests[0].includes(tag) && requests[0].includes(receipt));
+  assert.match(requests[0], /D:\\测试 项目/);
+  assert.match(requests[0], /WorkBuddy/);
+  assert.equal(state().auto, false);
+  const answer = "【待验收】总数 81\n核验 1：通过｜23+41+17\n局限：无\n";
+  await finish(answer + receipt, "success", "cua_run_code");
+  assert.equal(state().status, "待验收");
+  assert.ok(!$("#body").textContent.includes(receipt));
+  $("#reply textarea").value = "补充第二项";
+  await click("#send");
+  const next = state().desktopRuns.workbuddy;
+  assert.equal(next.tag, tag);
+  assert.notEqual(next.receipt, receipt);
+  assert.match(requests[1], /必须找回原对话/);
+  assert.match(requests[1], /补充第二项/);
+  await finish(answer + receipt, "success", "cua");
+  assert.equal(state().status, "受阻");
+  assert.equal(requests.length, 2);
+  await click("#readDesktop");
+  assert.match(requests[2], /本轮只读取/);
+  assert.doesNotMatch(requests[2], /补充第二项/);
+  assert.ok(requests[2].includes(next.receipt));
+  await finish(answer + "核验 2：通过｜第二项为 41\n" + next.receipt, "success", "cua");
+  assert.equal(state().status, "待验收");
+  assert.equal(reviews.length, 0);
+});
+test("Doubao text mode excludes cwd and prior results, requires actual desktop tool activity", async (t) => {
+  const { click, $, state, finish, requests } = start(t, [{
+    id: "work", engine: "harness", seq: 0, title: "写一行介绍",
+    answer: "【受阻】历史内部记录", status: "受阻", log: [], cwd: "D:\\internal",
+  }]);
+  await click("#entry");
+  chooseEngine($, "doubao");
+  assert.equal($("#useProject").checked, false);
+  $("#reply textarea").value = "改成口语";
+  await click("#send");
+  assert.match(requests[0], /豆包/);
+  assert.doesNotMatch(requests[0], /internal|历史内部记录/);
+  assert.match(requests[0], /只发送给定文字/);
+  await finish("【待验收】测试\n" + state().desktopRuns.doubao.receipt);
+  assert.equal(state().status, "受阻");
+  assert.equal(requests.length, 1);
+});
+test("manual fallback matches the round and checks local deliverables without sending again", async (t) => {
+  const { click, $, state, finish, requests, files } = start(t);
+  await click("#entry");
+  $("#task").value = "生成结果";
+  $("#cwd").value = "D:\\work";
+  chooseEngine($, "doubao");
+  await click("#useProject");
+  await click("#send");
+  assert.match(requests[0], /核对目录 D:\\work/);
+  await finish("【受阻】授权未完成");
+  const { receipt } = state().desktopRuns.doubao;
+  assert.ok($("#desktopPacket").value.endsWith(receipt));
+  assert.ok($("#useProject").disabled);
+  const report = "【待验收】[结果](./result.txt)\n核验 1：通过｜数据已逐条核对\n局限：无\n";
+  $("#desktopReply").value = report + "OD-R-00000000";
+  await click("#importDesktop");
+  assert.equal(state().status, "受阻");
+  files.set("result.txt", { version: 1, bytes: 3 });
+  $("#desktopReply").value = report + receipt;
+  await click("#importDesktop");
+  assert.equal(state().status, "待验收");
+  assert.equal(state().audit.files[0].path, "result.txt");
+  assert.equal(requests.length, 1);
+});
+test("manual transfer skips the model and keeps the task tag across follow-ups", async (t) => {
+  const { click, $, state, requests } = start(t);
+  await click("#entry");
+  $("#task").value = "写一句开场白";
+  chooseEngine($, "doubao");
+  await click("#manualDesktop");
+  await click("#send");
+  const { tag, receipt } = state().desktopRuns.doubao;
+  assert.equal(state().status, "待转交");
+  assert.ok($("#desktopPacket").closest("details").open);
+  assert.ok(!$("#readDesktop"));
+  $("#desktopReply").value = "【待决策】用什么语气？\n" + receipt;
+  await click("#importDesktop");
+  assert.equal(state().status, "待决策");
+  $("#reply textarea").value = "亲切";
+  await click("#send");
+  assert.equal(state().desktopRuns.doubao.tag, tag);
+  assert.notEqual(state().desktopRuns.doubao.receipt, receipt);
+  assert.match($("#desktopPacket").value, /亲切/);
+  assert.equal(requests.length, 0);
+});
+test("desktop automation cannot overlap across clients", async (t) => {
+  const { click, $, requests } = start(t, [{
+    id: "active", engine: "workbuddy", seq: 0, title: "进行中", running: true, log: [],
+  }]);
+  await click("#entry");
+  await click("#add");
+  $("#task").value = "生成文字";
+  chooseEngine($, "doubao");
+  await click("#send");
+  assert.match($("#err").textContent, /已有桌面任务/);
+  assert.equal(requests.length, 0);
+});
 test("new version replaces old paths, renders bold links and runs only the requested review model", async (t) => {
   const { click, $, state, files, requests, reviews } = start(t, [
     {
