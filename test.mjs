@@ -12,14 +12,19 @@ test("model catalog exposes only visible names and flags reject injected argumen
           slug: "b",
           visibility: "list",
           display_name: "Model B",
+          supported_reasoning_levels: [{ effort: "high" }, { effort: "bad" }],
           secret: "private",
         },
       ],
     }),
-    [{ id: "b", label: "Model B" }],
+    [{ id: "b", label: "Model B", efforts: ["high"] }],
   );
   assert.deepEqual(modelArgs("gpt-6-luna"), ["--model", "gpt-6-luna"]);
   assert.deepEqual(modelArgs(""), []);
+  assert.deepEqual(modelArgs("a", "high"), [
+    "--model", "a", "-c", 'model_reasoning_effort="high"',
+  ]);
+  assert.throws(() => modelArgs("", "--help"));
   assert.throws(() => modelArgs("--help"));
   assert.throws(() => modelArgs("a b"));
 });
@@ -191,4 +196,11 @@ test("replay does not duplicate progress, next round clears stale answer", () =>
   assert.equal(t.answer, "");
   assert.equal(t.status, "进行中");
   assert.equal(t.log.length, 3);
+});
+
+test("file URI display tolerates broken escapes and never activates decoded HTML", () => {
+  const html = feedback("参考 (file:///D:/a%ZZ/%3Cimg%20onerror%3Dx%3E.txt)。");
+  assert.match(html, /&lt;img onerror=x&gt;.txt/);
+  assert.doesNotMatch(html, /<img|data-path|href=/);
+  assert.match(html, /\)。/);
 });

@@ -16,6 +16,9 @@ import { createHash } from "node:crypto";
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const modelId = /^[a-z0-9][a-z0-9._-]{0,95}$/i;
+const effortLevels = new Set([
+  "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+]);
 export function visibleModels(catalog) {
   return catalog.models
     .filter(
@@ -27,6 +30,9 @@ export function visibleModels(catalog) {
     .sort((a, b) => a.priority - b.priority)
     .map((m) => ({
       id: m.slug,
+      efforts: (m.supported_reasoning_levels ?? [])
+        .map((level) => level.effort)
+        .filter((value) => effortLevels.has(value)),
       label: typeof m.display_name === "string" ? m.display_name : m.slug,
     }));
 }
@@ -36,11 +42,16 @@ export function localModels() {
     JSON.parse(readFileSync(join(home, "models_cache.json"), "utf8")),
   );
 }
-export function modelArgs(model) {
-  if (model == null || model === "") return [];
+export function modelArgs(model, effort = "") {
+  const args = [];
+  if (effort !== "") {
+    if (!effortLevels.has(effort)) throw Error("Codex 思考强度无效");
+    args.push("-c", 'model_reasoning_effort="' + effort + '"');
+  }
+  if (model == null || model === "") return args;
   if (typeof model !== "string" || !modelId.test(model))
     throw Error("Codex 模型 ID 格式无效");
-  return ["--model", model];
+  return ["--model", model, ...args];
 }
 const system = join(process.env.SystemRoot || "C:\\Windows", "System32");
 function locate() {
@@ -122,7 +133,7 @@ export function createBridge(dir = join(homedir(), ".only-decide", "codex")) {
       cwd = realpathSync(cwd);
       if (old && (old.cwd !== cwd || old.write !== write))
         throw Error("工作目录或授权与原会话不同");
-      const model = modelArgs(req.model);
+      const model = modelArgs(req.model, req.effort);
       const exe = locate(),
         env = environment();
       const opts = { env, cwd: homedir(), windowsHide: true, timeout: 10000 };

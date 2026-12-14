@@ -18,6 +18,7 @@ function start(test, existing = []) {
   };
   const reviews = [],
     judgments = [];
+  const opened = [];
   const requests = [],
     files = new Map();
   let send,
@@ -85,8 +86,8 @@ function start(test, existing = []) {
                     result: {
                       kind: "success",
                       text: JSON.stringify([
-                        { id: "a", label: "A" },
-                        { id: "b", label: "B" },
+                        { id: "a", label: "A", efforts: ["high", "ultra"] },
+                        { id: "b", label: "B", efforts: ["high"] },
                       ]),
                     },
                   },
@@ -97,6 +98,12 @@ function start(test, existing = []) {
               }
               requests.push(JSON.parse(cmd.slice(10)));
               return { ok: true, value: true };
+            },
+          },
+          desktopFiles: {
+            open: async (req) => {
+              opened.push({ ...req });
+              return { ok: true, value: { opened: true } };
             },
           },
           workspaceFiles: {
@@ -142,7 +149,7 @@ function start(test, existing = []) {
       await flush();
     }
   };
-  return { click, $, state, finish, files, requests, reviews, judgments };
+  return { click, $, state, finish, files, opened, requests, reviews, judgments };
 }
 test("new version replaces old paths, renders bold links and runs only the requested review model", async (t) => {
   const { click, $, state, files, requests, reviews } = start(t, [
@@ -171,12 +178,21 @@ test("new version replaces old paths, renders bold links and runs only the reque
   assert.equal($("#execModel").options.length, 3);
   $("#execModel").value = "a";
   $("#execModel").onchange();
+  $("#execEffort").value = "ultra";
+  $("#execEffort").onchange();
+  $("#reviewEffort").value = "ultra";
+  $("#reviewEffort").onchange();
   $("#reviewModel").value = "b";
   $("#reviewModel").onchange();
+  assert.equal($("#reviewEffort").value, "");
+  $("#reviewEffort").value = "high";
+  $("#reviewEffort").onchange();
+  assert.equal(state().effort, "ultra");
   await click("#pickModel");
   assert.equal(state().model, "a");
   await click("#send");
   assert.equal(reviews[0].model, "b");
+  assert.equal(reviews[0].effort, "high");
   assert.equal(requests.length, 0);
   assert.equal(state().status, "待验收");
 });
@@ -190,10 +206,14 @@ test("Codex model follows execution, resume, automatic repair and review", async
   );
   await click("#reloadModels");
   $("#execModel").value = "b";
+  $("#execModel").onchange();
+  $("#execEffort").value = "high";
   await click("#send");
   assert.equal(requests[0].model, "b");
   await finish("【待验收】缺证据");
   assert.equal(requests[1].model, "b");
+  assert.equal(requests[0].effort, "high");
+  assert.equal(requests[1].effort, "high");
   assert.equal(requests[1].resume, true);
   await finish(
     "【待验收】调研完成\n目的：评估试卖\n标杆：同类市场\n检视：核对三份报价\n核验 1：通过｜报价单比对\n局限：无",
@@ -465,4 +485,220 @@ test("direction preview cannot be skipped, Harness does not share by default", a
   assert.equal(state().status, "需复核");
   assert.equal(reviews.length, 0);
   assert.match($("#body").textContent, /方向样例/);
+});
+
+test("desktop file cards use verified paths, separate reveal and never launch scripts", async (t) => {
+  const { click, $, files, opened } = start(t, [{
+    id: "work", title: "分享", seq: 1, status: "待查看", log: [],
+    answer: "[分享版](质量/分享%20A.html) [表格](表.xlsx) [脚本](run.cmd) [越界](../x.html)",
+  }]);
+  await click("#entry");
+  const path = "D:/项目/质量/分享 A.html";
+  await click(".fileCard .asset");
+  assert.match($("#err").textContent, /找不到文件/);
+  files.set("质量/分享 A.html", { absolutePath: path });
+  files.set("表.xlsx", { absolutePath: "D:/项目/表.xlsx" });
+  files.set("run.cmd", { absolutePath: "D:/项目/run.cmd" });
+  await click(".fileCard .asset");
+  assert.equal($("#err").textContent, "");
+  await click('[data-action="reveal"]');
+  await click('[data-path="表.xlsx"]');
+  await click('[data-path="run.cmd"]');
+  assert.equal($('[data-path="../x.html"]'), null);
+  assert.deepEqual(opened, [
+    { path }, { path, action: "reveal" }, { path: "D:/项目/表.xlsx" },
+    { path: "D:/项目/run.cmd", action: "reveal" },
+  ]);
+});
+
+async function deepTask(t, goal = "分析市场数据报告") {
+  const app = start(t);
+  const { click, $ } = app;
+  await click("#entry");
+  $("#task").value = goal;
+  $("#level").value = "深入";
+  $("#engine").value = "codex";
+  $("#engine").dispatchEvent(new ($("#engine").ownerDocument.defaultView.Event)("change"));
+  await click("#send");
+  return app;
+}
+const evidence = "【待验收】分析结果\n核验 1：通过｜抽查两份原始统计\n目的：辅助选择\n标杆：对比同类统计\n检视：交叉检验单位\n局限：无";
+
+test("deep review fixes two distinct defects and rechecks without auto-accepting", async (t) => {
+  const { requests, reviews, finish, judgments, state } = await deepTask(t);
+  judgments.push("【返工】第二行混用不同统计单位，请统一", "【返工】末尾缺少关键假设的反例说明", "【通过】两处问题都已修正，能核实计算依据");
+  await finish(evidence);
+  await finish(evidence + "。");
+  await finish(evidence + "。。");
+  assert.equal(requests.length, 3);
+  assert.equal(reviews.length, 3);
+  assert.match(reviews[2].text, /抽查计算/);
+  assert.match(reviews[2].text, /不同统计单位/);
+  assert.match(requests[2].text, /关键假设/);
+  assert.equal(state().status, "待验收");
+  assert.ok(!state().done);
+});
+
+test("repeated rejection and explicit one-retry cap each stop the loop", async (t) => {
+  for (const cap of [1, 2]) {
+    const { click, $, finish, judgments, state, requests } = start(t);
+    await click("#entry");
+    $("#task").value = "调研";
+    $("#level").value = "深入";
+    $("#retryLimit").value = String(cap);
+    $("#judge").checked = true;
+    await click("#send");
+    judgments.push("【返工】来源有冲突，需要重新核对", cap === 1 ?
+      "【返工】仍需补全对照组样本量" : "【返工】来源有冲突，需要重新核对");
+    await finish(evidence);
+    await finish(evidence);
+    assert.equal(requests.length, 2);
+    assert.equal(state().status, "需复核");
+    if (cap === 2) assert.match(state().audit.gaps.join(""), /停止自动返工/);
+  }
+});
+
+test("late-stage blocker is reconsidered once, original decision is passed through", async (t) => {
+  const { click, finish, judgments, reviews, requests, state } = await deepTask(t);
+  await finish("【待决策】\n问题：交付阶段？\n选项：内部评阅\n选项：准备正式版");
+  await click('[data-choice="0"]');
+  await click("#send");
+  judgments.push("【后续提醒】仅发布前需要核实，内部评阅稿已完成");
+  await finish("【受阻】内部稿已完成，缺上线前核对资料");
+  assert.equal(reviews[0].write, false);
+  assert.match(reviews[0].text, /交付阶段？ → 内部评阅/);
+  assert.match(requests[2].text, /禁止修改文件/);
+  await finish("【受阻】仍无法确认当前数据");
+  assert.equal(reviews.length, 1);
+  assert.equal(state().status, "受阻");
+});
+
+test("real tradeoffs remain for the user", async (t) => {
+  const { click, finish, judgments, requests, state, $ } = await deepTask(t);
+  await finish("【待决策】先确认范围");
+  $("#reply textarea").value = "国内市场";
+  await click("#send");
+  judgments.push("【待决策】新增样本范围会影响成本，需要用户决定");
+  await finish("【待决策】\n问题：扩大样本？\n选项：是\n选项：否");
+  assert.equal(requests.length, 2);
+  assert.equal(state().status, "待决策");
+  assert.ok($('[data-choice="0"]'));
+});
+
+test("only supported habits are suggested, saved by choice and isolated by directory", async (t) => {
+  const { click, $, finish, state } = start(t);
+  await click("#entry");
+  $("#cwd").value = "D:/work";
+  $("#cwd").onchange();
+  $("#task").value = "整理记录，每次先写结论";
+  await click("#send");
+  await finish("【待决策】需要补充\n偏好：红色\n偏好依据：用红色标记");
+  assert.equal($("#habits").childElementCount, 0);
+  $("#reply textarea").value = "每次先写结论";
+  await click("#send");
+  await finish("【待验收】结论\n核验 1：通过｜整理完成\n核验 2：通过｜开头已写总结\n局限：无\n偏好：结论先行\n偏好依据：每次先写结论");
+  assert.equal(state().habits.length, 1);
+  await click("#accept");
+  await click("#add");
+  assert.equal($("#preference").value, "");
+  await click("#habits button");
+  assert.equal($("#preference").value, "结论先行");
+  await click("#savePref");
+  for (const [dir, value] of [["D:/other", ""], ["d:/WORK/", "结论先行"]]) {
+    $("#cwd").value = dir;
+    $("#cwd").onchange();
+    assert.equal($("#preference").value, value);
+  }
+  await click("#forgetPref");
+  $("#cwd").onchange();
+  assert.equal($("#preference").value, "");
+});
+
+test("reusing a decision requires a real quote, and permissions never enter triage", async (t) => {
+  for (const [question, quote, expected] of [
+    ["范围是哪里？", "华北地区", 3],
+    ["范围是哪里？", "华南地区", 2],
+    ["是否授权发布？", "华北地区", 2],
+  ]) {
+    const { click, finish, judgments, reviews, requests, $ } = await deepTask(t);
+    await finish("【待决策】确认范围");
+    $("#reply textarea").value = "华北地区";
+    await click("#send");
+    judgments.push("【复用决定】原话“" + quote + "”已给出范围");
+    await finish("【待决策】\n问题：" + question + "\n选项：确认\n选项：取消");
+    assert.equal(requests.length, expected);
+    assert.equal(reviews.length, question.includes("授权") ? 0 : 1);
+  }
+});
+
+test("encoded file references collapse in old tasks without changing the stored prompt", async (t) => {
+  const uri = "file:///D:/02%20%E4%BA%A7%E5%93%81/site/cycle.html";
+  const title = "参考周期页面（" + uri + "）。继续打磨。";
+  const { $, click, state, opened } = start(t, [{
+    id: "work", title, quality: true, seq: 1, status: "待查看",
+    answer: "资料 " + uri + "。", log: [{ text: title, at: 1 }], orders: [title],
+    limits: '使用"D:\\02 产品设计\\02 测试\\旧版页面\\20261210 官网调整\\报表.xlsx"的数据',
+  }]);
+  await click("#entry");
+  assert.doesNotMatch($("#list").textContent, /file:|%E4/);
+  for (const id of ["basis", "brief", "body", "history", "log"]) {
+    const ref = $("#" + id + " .pathRef");
+    assert.equal(ref.firstElementChild.textContent, "cycle.html");
+    assert.equal(ref.title, "D:/02 产品/site/cycle.html");
+    assert.ok(ref.lastElementChild.hidden);
+  }
+  assert.match($("#basis").textContent, /继续打磨/);
+  assert.equal($("#brief .note .pathRef").firstElementChild.textContent, "报表.xlsx");
+  await click("#basis .pathRef");
+  assert.equal($("#basis .pathRef").lastElementChild.hidden, false);
+  await click("#basis .pathRef");
+  assert.ok($("#basis .pathRef").lastElementChild.hidden);
+  assert.equal(state().title, title);
+  assert.deepEqual(opened, []);
+});
+
+test("new Codex jobs expose both permissions, default to automatic review and lock on send", async (t) => {
+  for (const readOnly of [false, true]) {
+    const { click, $, requests } = start(t);
+    await click("#entry");
+    assert.ok($("#permissions").hidden);
+    $("#task").value = "整理已有记录";
+    $("#engine").value = "codex";
+    $("#engine").dispatchEvent(new ($("#engine").ownerDocument.defaultView.Event)("change"));
+    assert.equal($("#permissions").hidden, false);
+    assert.equal($('[data-mode="write"]').getAttribute("aria-pressed"), "true");
+    if (readOnly) await click('[data-mode="read"]');
+    await click("#send");
+    assert.equal(requests[0].write, !readOnly);
+    assert.ok($('[data-mode="write"]').disabled);
+    assert.ok($('[data-mode="read"]').disabled);
+    assert.equal($("#permissionBadge").textContent, readOnly ? "只读" : "自动审批");
+  }
+});
+
+test("blocked read-only job prepares an editable, independent automatic-approval draft", async (t) => {
+  const old = {
+    id: "original", title: "分析首页", engine: "codex", write: false, bound: true,
+    cwd: "D:/stats", criteria: "列出表格", limits: "不外发", orders: ["分省统计"],
+    model: "a", effort: "high", reviewModel: "b", reviewEffort: "high",
+    status: "受阻", answer: "【受阻】approval request failed", log: [], seq: 5,
+  };
+  const { click, $, requests, state } = start(t, [old]);
+  await click("#entry");
+  await click("#retryApproval");
+  assert.equal(requests.length, 0);
+  assert.equal(state().write, false);
+  assert.equal($("#cwd").value, old.cwd);
+  assert.equal($("#task").value, old.title);
+  assert.equal($("#mode").value, "write");
+  assert.equal($("#execModel").value, "a");
+  assert.equal($("#reviewEffort").value, "high");
+  await click("#send");
+  assert.equal(state().previousSession, old.id);
+  assert.notEqual(state().id, old.id);
+  assert.equal(requests[0].resume, false);
+  assert.equal(requests[0].write, true);
+  assert.equal(requests[0].effort, "high");
+  for (const text of [old.title, old.limits, old.criteria, ...old.orders])
+    assert.ok(requests[0].text.includes(text));
 });
