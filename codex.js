@@ -54,7 +54,7 @@ export function modelArgs(model, effort = "") {
   return ["--model", model, ...args];
 }
 const system = join(process.env.SystemRoot || "C:\\Windows", "System32");
-function locate() {
+export function locate() {
   if (process.platform !== "win32") return "codex";
   const path = execFileSync(
     join(system, "WindowsPowerShell/v1.0/powershell.exe"),

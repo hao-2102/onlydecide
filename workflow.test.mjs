@@ -2,14 +2,19 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
+import { envelope } from "./history.js";
 const source = readFileSync(new URL("./client.js", import.meta.url), "utf8");
 const flush = () => new Promise((r) => setTimeout(r, 15));
-function start(test, existing = []) {
+function start(test, existing = [], learning) {
   const { window: w } = new JSDOM("<body></body>", {
     url: "https://localhost",
     runScripts: "outside-only",
   });
   const dialogs = w.HTMLDialogElement.prototype;
+  if (learning) {
+    Object.defineProperty(w.crypto,"subtle",{value:crypto.subtle});
+    Object.assign(w,{Blob,Response,DecompressionStream});
+  }
   dialogs.close = function () {
     this.open = false;
   };
@@ -40,10 +45,17 @@ function start(test, existing = []) {
               assert.equal(args.length, 1);
               return {
                 ok: true,
-                value: { sessionId: "review-" + reviews.length },
+                value: { sessionId: learning ? "learn-" + (++learning.seq) : "review-" + reviews.length },
               };
             },
             async *follow({ address }) {
+              if (address.sessionId.startsWith("learn-")) {
+                yield {type:"snapshot",records:[
+                  {event:{type:"assistant/message",data:{message:{content:[{type:"text",text:learning.answer}]}}}},
+                  {event:{type:"turn/end",data:{reason:"stop"}}},
+                ]};
+                return;
+              }
               if (address.sessionId.startsWith("review-")) {
                 yield {
                   type: "snapshot",
@@ -79,6 +91,12 @@ function start(test, existing = []) {
           },
           commands: {
             execute: async (id, cmd) => {
+              if (cmd.startsWith("/od-history ")) {
+                const q=JSON.parse(cmd.slice(12));
+                learning.calls.push(q.action);
+                const data=q.action==="list"?learning.rows.map(({id,title,updated})=>({id,title,updated})):learning.rows.find(x=>x.id===q.ids[0]);
+                return {ok:true,value:{result:{kind:"success",text:JSON.stringify({part:envelope(data,q.key)})}}};
+              }
               if (cmd === "/od-models")
                 return {
                   ok: true,
@@ -821,4 +839,115 @@ test("blocked read-only job prepares an editable, independent automatic-approval
   assert.equal(requests[0].effort, "high");
   for (const text of [old.title, old.limits, old.criteria, ...old.orders])
     assert.ok(requests[0].text.includes(text));
+});
+
+async function waitForUI(fn) {
+  for(let i=0;i<200;i++) {
+    if(fn()) return;
+    await flush();
+  }
+  assert.fail("没有收到预期界面状态");
+}
+const lesson = {
+  rule:"在结论前后给出可追踪的依据",test:"逐个核对来源和统计区间",
+  tags:"分析,调研",except:"纯翻译",evidence:"请注明样本区间",
+};
+test("case study uses Harness, must be enabled and never transmits original material to a task",async t=>{
+  const {click,$,requests,state}=start(t,[],{seq:0,answer:JSON.stringify({
+    summary:"标注了来源与样本区间",rules:[lesson]
+  })});
+  await click("#entry");await click("#experience");await click('[data-tab="cases"]');
+  $("#exampleTitle").value="一份简报";
+  $("#exampleBody").value="范例原文ABC";
+  await click('[data-exp="saveCase"]');
+  assert.equal(requests.length,0);
+  await click('[data-exp="studyCase"]');
+  assert.match(requests[0],/范例原文ABC/);
+  assert.match($("#experienceBody").textContent,/待确认 1/);
+  await click('[data-exp="toggle"]');
+  await click("#expClose");
+  $("#task").value="分析行业样本";
+  await click("#send");
+  assert.equal(state().standards.length,1);
+  assert.ok(requests[1].includes(lesson.test));
+  assert.doesNotMatch(requests[1],/范例原文ABC|请注明样本区间/);
+});
+test("history shows a repeated ID once and selects same-title threads separately",async t=>{
+  const id=crypto.randomUUID(),updated=Date.now()-12*86400000;
+  const row={id,updated,title:"同名"};
+  const {click,$}=start(t,[],{seq:0,calls:[],rows:[
+    {...row,title:"旧标题",updated:updated-1000},row,row,{...row,id:crypto.randomUUID()}
+  ]});
+  await click("#entry");await click("#experience");await click('[data-tab="history"]');
+  await waitForUI(()=>$("[data-thread]"));
+  assert.equal($("#expCount").textContent,"已选 0 / 2");
+  assert.doesNotMatch($("#historyRows").textContent,/旧标题/);
+  await click("[data-thread]");
+  assert.equal($("#historyRows").querySelectorAll(":checked").length,1);
+  assert.equal($("#expCount").textContent,"已选 1 / 2");
+  await click('[data-exp="select"]');
+  assert.equal($("#expCount").textContent,"已选 2 / 2");
+  await click('[data-exp="select"]');
+  assert.equal($("#expCount").textContent,"已选 0 / 2");
+});
+test("encrypted catalog filters recent threads, only selected text reaches Harness, invented quotes are ignored",async t=>{
+  const id=crypto.randomUUID();
+  const data={seq:0,calls:[],rows:[
+    {id,title:"历史会话",updated:Date.now()-11*86400000,messages:[
+      {role:"user",text:"请注明样本区间。 A@example.org"}, {role:"assistant",text:"最终交付已完成"}
+    ]},
+    {id:crypto.randomUUID(),title:"活跃任务",updated:Date.now(),messages:[]},
+  ],answer:JSON.stringify({outcome:"已实际采用",outcomeQuote:"用户很满意",summary:"已交付，未确认",rules:[lesson,{...lesson,rule:"无依据",evidence:"最终交付已完成"}]})};
+  const {click,$,requests,state}=start(t,[],data);
+  await click("#entry");await click("#experience");await click('[data-tab="history"]');
+  await waitForUI(()=>$("[data-thread]"));
+  assert.doesNotMatch($("#historyRows").textContent,/活跃任务/);
+  await click("[data-thread]");
+  assert.equal(requests.length,0);
+  await click("#expLearn");
+  await waitForUI(()=>$('[data-exp="toggle"]'));
+  assert.deepEqual(data.calls,["list","read"]);
+  assert.match(requests[0],/请注明样本区间/);
+  assert.doesNotMatch(requests[0],/A@example.org/);
+  assert.match($("#experienceBody").textContent,/可能已采用/);
+  assert.doesNotMatch($("#experienceBody").textContent,/无依据/);
+  const result=$("[data-result]");
+  assert.equal(result.selectedOptions[0].textContent,"AI · 可能已采用");
+  result.value="已复制或截图采用";
+  result.dispatchEvent(new result.ownerDocument.defaultView.Event("change",{bubbles:true}));
+  await click('[data-tab="history"]');
+  await click("#expLearn");
+  await waitForUI(()=>$("[data-result]"));
+  assert.equal($("[data-result]").value,"已复制或截图采用");
+  assert.match(requests[1],/已复制或截图采用/);
+  await click("#expClose");
+  $("#task").value="分析市场";
+  await click("#send");
+  assert.equal(state().standards.length,0);
+  assert.doesNotMatch(requests[2],/逐个核对来源和统计区间/);
+});
+test("imported JSON previews locally and hides progress without revisiting original threads",async t=>{
+  const data={seq:0,calls:[],rows:[],answer:JSON.stringify({outcome:"明确认可",outcomeQuote:"这个可以",summary:"认可",rules:[]})};
+  const {click,$,requests}=start(t,[],data);
+  await click("#entry");await click("#experience");await click('[data-tab="history"]');
+  await waitForUI(()=>$("#historyRows").textContent.includes("没有匹配"));
+  const imported={format:"only-decide/1",source:"codex",threads:[{
+    id:crypto.randomUUID(),updated:Date.now(),title:"本机导入",
+    messages:[{role:"user",text:"请给一份清单"},{role:"assistant",phase:"commentary",text:"进度消息"},
+      {role:"assistant",text:"最终结果"},{role:"user",text:"这个可以"}]
+  }]};
+  const file=$("#expImport");
+  Object.defineProperty(file,"files",{value:[{text:async()=>JSON.stringify(imported)}]});
+  file.dispatchEvent(new file.ownerDocument.defaultView.Event("change",{bubbles:true}));
+  await waitForUI(()=>$("[data-thread]"));
+  await click("[data-thread]");await click("#expPreview");
+  assert.equal($("#expExport").disabled,true);
+  assert.match($("#expDetail").textContent,/最终结果/);
+  assert.doesNotMatch($("#expDetail").textContent,/进度消息/);
+  assert.equal(requests.length,0);
+  await click("#expLearn");
+  await waitForUI(()=>$("[data-result]"));
+  assert.deepEqual(data.calls,["list"]);
+  assert.doesNotMatch(requests[0],/进度消息/);
+  assert.equal($("[data-result]").selectedOptions[0].textContent,"AI · 明确认可");
 });

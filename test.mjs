@@ -1,8 +1,52 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, unlinkSync, rmdirSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { batch } from "./history.js";
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { createBridge, modelArgs, visibleModels } from "./codex.js";
+test("duplicate IDs across pages and archives keep one latest row, same titles remain independent",async ()=>{
+  const row=(id,updatedAt,preview="同名")=>({id,updatedAt,preview});
+  const rpc=async (_,p)=>p.archived ? {data:[row("a",3)]} : p.cursor ?
+    {data:[row("a",2),row("b",1)]} :
+    {data:[row("a",1,"旧标题"),row("a",3)],nextCursor:"two"};
+  const list=await batch(rpc,{action:"list",archived:true});
+  assert.deepEqual(list.map(t=>[t.id,t.updated,t.title,t.archived]),[
+    ["a",3000,"同名",false],["b",1000,"同名",false]
+  ]);
+});
+test("Codex exports selected conversations across pages without tools or reasoning", async t=>{
+  const dir = mkdtempSync(join(tmpdir(),"od-export-"));
+  let path;
+  t.after(()=>{ if(path) unlinkSync(path); rmdirSync(dir); });
+  const called = [];
+  async function rpc(method, {cursor,threadId,archived,currentAccountOnly}) {
+    if (method==="thread/list") {
+      assert.equal(currentAccountOnly,true);
+      assert.equal(archived,false);
+      return {data:(cursor?["a","empty"]:["b","a"]).map(id=>({id,updatedAt:1000,preview:id})),nextCursor:cursor?null:"more"};
+    }
+    assert.equal(method,"thread/turns/list");
+    called.push(threadId);
+    if (threadId==="empty") return {data:[]};
+    return {data:[{id:"turn",items:cursor ? [{type:"agentMessage",text:"答复"}] : [
+      {type:"userMessage",content:[{type:"text",text:"用户原文"},{type:"image",url:"private"}]},
+      {type:"reasoning",text:"private"},{type:"commandExecution",text:"private"}
+    ]}],nextCursor:cursor?null:"last"};
+  }
+  await assert.rejects(batch(rpc,{action:"read",ids:["unknown"]},dir),/重新读取/);
+  const result = await batch(rpc,{action:"export",ids:["a","empty"]},dir);
+  path = result.path;
+  assert.deepEqual(called,["a","a","empty"]);
+  assert.equal(result.count,1);
+  const raw=readFileSync(path,"utf8");
+  assert.doesNotMatch(raw,/private/);
+  const saved=JSON.parse(raw);
+  assert.deepEqual(saved.skipped,["empty"]);
+  assert.equal(saved.format,"only-decide/1");
+  assert.deepEqual(saved.threads[0].messages.map(m=>m.text),["用户原文","答复"]);
+});
 test("model catalog exposes only visible names and flags reject injected arguments", () => {
   assert.deepEqual(
     visibleModels({
@@ -64,9 +108,6 @@ test("aborting the UI wait leaves a single resumable worker and delivers once", 
   assert.match((await run(poll)).text, /完成/);
   assert.equal(runs, 1);
 });
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { createHash } from "node:crypto";
 
 // Exercise the actual event reducer without booting Electron.

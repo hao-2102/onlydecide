@@ -1,5 +1,6 @@
 import { createBridge, localModels } from "./codex.js";
 import { randomUUID } from "node:crypto";
+import { historyCommand } from "./history.js";
 
 // Keep the worker owned by the plugin. A lost UI request may only lose
 // a wait, never start a second worker or cancel the first one.
@@ -66,6 +67,12 @@ export const inject = ["commands"];
 export function apply(ctx) {
   const bridge = createBridge();
   ctx.effect(() => () => bridge.dispose());
+  ctx.commands.register({
+    name: "od-history",
+    description: "Only Decide · 导出本机 Codex 对话",
+    recordInput: false,
+    handler: historyCommand(),
+  });
   ctx.commands.register({
     name: "od-models",
     description: "Only Decide · 读取本机 Codex 模型列表",
