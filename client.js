@@ -676,6 +676,8 @@ window.__ModuleLoader__.load({
  #experienceBody textarea{margin:6px 0}
  #experienceBody .expBar input:not([type=checkbox]){flex:1;min-width:130px}
  #experienceBody .expLine{display:flex;align-items:center;gap:12px;border-bottom:1px solid var(--line);padding:10px 4px;margin:0;cursor:pointer}
+ #experienceBody .expLine b{font-weight:600;color:var(--ink)}
+ #experienceBody .expLine em{font-size:11px;padding:1px 6px;margin-right:4px}
  .expLine span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
  .expLine:hover{background:#f7f7f8}
  #experienceBody .expCard{border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin:12px 0;white-space:normal}
@@ -690,7 +692,7 @@ window.__ModuleLoader__.load({
  <section><header><strong>委派工作台</strong><div class="row"><button id="open">查看会话 ↗</button><button id="close">关闭</button></div></header><div id="detail"></div><div id="err" role="alert"></div><footer></footer></section></main></dialog><dialog id="view"><header><strong id="filename"></strong><button id="reveal">定位文件</button><button id="back">返回</button></header><div id="content"></div></dialog>
  <dialog id="experienceDialog">
  <header><h1>工作经验</h1><button id="expClose">关闭</button></header>
- <div id="experienceTabs"><button data-tab="rules">交付标准</button><button data-tab="history">Codex 历史</button><button data-tab="cases">优秀案例</button></div>
+ <div id="experienceTabs"><button data-tab="rules">交付标准</button><button data-tab="history">历史记录</button><button data-tab="cases">优秀案例</button></div>
  <div id="experienceBody"></div>
  <div class="expBar" id="expFooter"><span id="experienceStatus" class="spacer" role="status"></span><button hidden id="expStop" data-exp="stop">停止学习</button></div>
  </dialog>`;
@@ -717,7 +719,8 @@ window.__ModuleLoader__.load({
         const studio = $("#experienceDialog");
         const panel = $("#experienceBody");
         let tab = "rules", catalog = [], selected = new Set(), learnController;
-        let search = "", days = 10, archived = false, listing = false;
+        let search = "", days = 10, archived = false, listing = false, pick = false, scanning = false, scanRun = 0;
+        const scanned = new Map();
         let historySession, keyPair, exported;
         const message = (text) => { $("#experienceStatus").textContent = text; };
         const toBytes = (s) => Uint8Array.from(atob(s), c=>c.charCodeAt(0));
@@ -777,8 +780,9 @@ window.__ModuleLoader__.load({
         }
         function mask(s) {
           return s.replace(/(?:sk-|ghp_|github_pat_)[\w-]{12,}/gi,"[已隐藏]")
-            .replace(/((?:token|password|api[_-]?key|authorization|密码|密钥)\s*[:=：]\s*)(?:Bearer\s+)?[^\s,;]+/gi,"$1[已隐藏]")
-            .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,"[邮箱]").replace(/(^|\D)1[3-9]\d{9}(?!\d)/g,"$1[手机号]");
+            .replace(/((?:token|password|api[_-]?key|authorization|密码|密钥|口令)\s*(?:[:=：]|是|为)\s*)(?:Bearer\s+)?[^\s,;，；]+/gi,"$1[已隐藏]")
+            .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,"[邮箱]").replace(/(^|\D)1[3-9]\d{9}(?!\d)/g,"$1[手机号]")
+            .replace(/\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g,"[IP]");
         }
         function material(thread) {
           const messages = thread.messages.filter(m=>m.role==="user" || (m.role==="assistant" && m.phase!=="commentary"));
@@ -886,19 +890,31 @@ window.__ModuleLoader__.load({
           });
         }
         function dateText(ms) { return new Date(ms).toLocaleDateString("zh-CN"); }
-        function matches() {
+        // 推荐只给理由，不替用户勾选。理由来自对话结构，不来自标题猜测。
+        const why = (s) => [
+          s.rework >= 3 && "返工 " + s.rework + " 次",
+          s.rejects && "否定 " + s.rejects + " 次",
+          s.gap >= 24 && "隔 " + Math.round(s.gap / 24) + " 天才回来",
+        ].filter(Boolean).join(" · ");
+        const score = (s) => s.rework * 2 + s.rejects * 3 + (s.gap >= 24 ? 4 : 0);
+        const advised = (s) => !!s && score(s) >= 6;
+        // onlyPick=false 时不看推荐筛选，用于扫描待分析会话。
+        function matches(onlyPick = pick) {
           const cutoff = Date.now()-days*86400000;
-          return catalog.filter(t=>(!days || t.updated < cutoff) &&
+          const rows = catalog.filter(t=>(!days || t.updated < cutoff) &&
             t.title.toLowerCase().includes(search.trim().toLowerCase()));
+          return onlyPick ? rows.filter(t=>advised(scanned.get(t.id))).sort((a,b)=>score(scanned.get(b.id))-score(scanned.get(a.id))) : rows;
         }
         function historyRows() {
           $("#expDetail").replaceChildren();
           const rows=matches();
-          $("#historyRows").innerHTML = rows.map(t=>
-            '<label class="expLine"><input type="checkbox" data-thread="'+esc(t.id)+'" '+(selected.has(t.id)?"checked":"")+'><span>'+
-            esc(t.title)+'</span><small>'+(library.reviews.some(r=>r.source===t.id)?"已学习 · ":"")+
-            (t.archived?"归档 · ":"")+dateText(t.updated)+'</small></label>').join("") ||
-            '<p class="empty">'+(listing?"正在读取…":"没有匹配的会话")+'</p>';
+          $("#historyRows").innerHTML = rows.map(t=>{
+            const s=scanned.get(t.id);
+            return '<label class="expLine"><input type="checkbox" data-thread="'+esc(t.id)+'" '+(selected.has(t.id)?"checked":"")+'><span>'+
+            esc(mask(t.title))+'</span><small>'+(t.source?'<em>'+(t.source==="harness"?"Harness":"Codex")+'</em> ':'')+(s&&why(s)?'<b>'+esc(why(s))+'</b> · ':'')+(library.reviews.some(r=>r.source===t.id)?"已学习 · ":"")+
+            (t.archived?"归档 · ":"")+dateText(t.updated)+'</small></label>';
+          }).join("") ||
+            '<p class="empty">'+(listing?"正在读取…":pick?"没有值得推荐的会话，可放宽时间范围或取消勾选":"没有匹配的会话")+'</p>';
           $("#expCount").textContent = "已选 "+selected.size+" / "+rows.length;
           $("#expExport").disabled = !selected.size || listing || !!catalog[0]?.messages;
           $("#expLearn").disabled = !selected.size || selected.size>10 || listing;
@@ -906,21 +922,27 @@ window.__ModuleLoader__.load({
         }
         const buttons = (action,text,primary=false) =>
           '<button type="button" data-exp="'+action+'" '+(primary?'class="solid"':'')+'>'+text+'</button>';
+        const hint = () =>
+          scanning ? "正在分析对话结构… "
+          : pick ? "推荐依据返工次数、明确否定和回归间隔，勾选后学习。 "
+          : "";
         function renderStudio() {
           for (const button of studio.querySelectorAll("[data-tab]"))
             button.setAttribute("aria-pressed",String(tab===button.dataset.tab));
           $("#expStop").hidden = !learnController;
           if (tab==="history") {
             panel.innerHTML = '<div class="expBar"><input id="expSearch" placeholder="搜索标题" value="'+esc(search)+'"><select id="expDays" aria-label="未活跃时间"><option value="10">超过 10 天</option><option value="30">超过 30 天</option><option value="0">全部时间</option></select>'+
-              '<label><input type="checkbox" id="expArchive" '+(archived?"checked":"")+'> 含归档</label>'+buttons("refresh","刷新")+
+              '<label><input type="checkbox" id="expArchive" '+(archived?"checked":"")+'> 含归档</label>'+
+              '<label title="只列出返工多、有明确否定或隔很久才回来的对话"><input type="checkbox" id="expPick" '+(pick?"checked":"")+'> 只看推荐</label>'+buttons("refresh","刷新")+
               '<label><input type="file" id="expImport" accept=".json" hidden><span class="filePick">导入 JSON</span></label></div>'+
               '<div class="expBar">'+buttons("select","全选 / 清空")+'<small id="expCount"></small><span class="spacer"></span><button id="expPreview" data-exp="preview">预览</button><button id="expExport" data-exp="export">导出 JSON</button><button class="solid" id="expLearn" data-exp="learn">用 Harness 学习</button></div>'+
-              '<small>导出保留对话原文。学习会把所选对话的文字发给 Harness 模型，每批最多 10 条，长对话节选。</small>'+
+              '<small id="expHint">'+hint()+'导出保留对话原文。学习会把所选对话的文字发给 Harness 模型，每批最多 10 条，长对话节选。</small>'+
               '<div id="exported"></div><div id="expDetail"></div><div id="historyRows"></div>';
             $("#expDays").value=String(days);
             $("#expSearch").oninput = e=>{search=e.target.value; selected.clear(); historyRows();};
-            $("#expDays").onchange = e=>{days=Number(e.target.value); selected.clear(); historyRows();};
+            $("#expDays").onchange = e=>{days=Number(e.target.value); selected.clear(); historyRows(); void scanThreads();};
             $("#expArchive").onchange=e=>{archived=e.target.checked; runStudio("refresh");};
+            $("#expPick").onchange=e=>{pick=e.target.checked; selected.clear(); $("#expHint").textContent=hint(); historyRows(); if(pick) void scanThreads();};
             $("#expImport").onchange=()=>runStudio("import");
             $("#historyRows").onchange=e=>{
               const b=e.target;
@@ -974,9 +996,36 @@ window.__ModuleLoader__.load({
           }
           return [...latest.values()].sort((a,b)=>b.updated-a.updated);
         }
+        // 只分析当前筛选范围内、尚未分析的会话。默认时间档通常远少于 40 条，
+        // 不必为看不见的会话花时间。分批之间释放宿主锁，列表立即可用。
+        // 导入的 JSON 已在本机，不需要再分析；分析失败也不阻塞手动选择。
+        async function scanThreads() {
+          if (scanning || catalog[0]?.messages) return;
+          const pending = matches(false).filter(t=>!scanned.has(t.id)).slice(0,40).map(t=>t.id);
+          if (!pending.length) return;
+          const run = ++scanRun;
+          scanning = true;
+          if (tab==="history") renderStudio();
+          try {
+            for (let i = 0; i < pending.length; i += 4) {
+              if (run !== scanRun) return;
+              const part = await historyRequest({action:"scan", ids:pending.slice(i, i+4)});
+              for (const s of part) scanned.set(s.id, s);
+              if (tab==="history") historyRows();
+              // 每批之间让出主线程，界面可响应，理由逐批出现。
+              await new Promise((r) => setTimeout(r, 0));
+            }
+          } catch {} finally {
+            if (run === scanRun) scanning = false;
+            if (tab==="history") renderStudio();
+          }
+        }
         async function loadCatalog() {
+          scanRun++;
+          scanning = false;
           selected.clear();
           catalog=[];
+          scanned.clear();
           listing=true;
           renderStudio();
           try {
@@ -986,6 +1035,7 @@ window.__ModuleLoader__.load({
             listing=false;
             if(tab==="history") renderStudio();
           }
+          void scanThreads();
         }
         async function getThread(id) {
           const item=catalog.find(x=>x.id===id);
@@ -1061,10 +1111,11 @@ window.__ModuleLoader__.load({
               if (!file) return;
               const obj=JSON.parse(await file.text());
               if (obj.format!=="only-decide/1" || !Array.isArray(obj.threads) ||
-                !obj.threads.every(t=>typeof t.title==="string" && /^[a-f\d-]{36}$/i.test(t.id) &&
+                !obj.threads.every(t=>typeof t.title==="string" && /^(?:session-)?[a-f\d-]{36}$/i.test(t.id) &&
                 Number.isFinite(t.updated) && Array.isArray(t.messages) && t.messages.every(m=>typeof m.text==="string")))
                 throw Error("请选择 Only Decide 导出的对话 JSON");
               catalog=uniqueThreads(obj.threads);
+              scanned.clear();
               selected.clear();search="";days=0;
               message("已载入本地文件 · "+catalog.length+" 条，刷新可返回本机列表");
             }

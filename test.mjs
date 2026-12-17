@@ -1,7 +1,9 @@
-import { readFileSync, mkdtempSync, unlinkSync, rmdirSync, writeFileSync, rmSync } from "node:fs";
+import { readFileSync, mkdtempSync, unlinkSync, rmdirSync, writeFileSync, rmSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { batch } from "./history.js";
+import { zstdCompressSync } from "node:zlib";
+import { batch, signals } from "./history.js";
+import { harnessCatalog, harnessTranscript } from "./harness.js";
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
@@ -12,7 +14,8 @@ test("duplicate IDs across pages and archives keep one latest row, same titles r
     {data:[row("a",2),row("b",1)]} :
     {data:[row("a",1,"旧标题"),row("a",3)],nextCursor:"two"};
   const list=await batch(rpc,{action:"list",archived:true});
-  assert.deepEqual(list.map(t=>[t.id,t.updated,t.title,t.archived]),[
+  const codex=list.filter(t=>t.source!=="harness");
+  assert.deepEqual(codex.map(t=>[t.id,t.updated,t.title,t.archived]),[
     ["a",3000,"同名",false],["b",1000,"同名",false]
   ]);
 });
@@ -244,4 +247,95 @@ test("file URI display tolerates broken escapes and never activates decoded HTML
   assert.match(html, /&lt;img onerror=x&gt;.txt/);
   assert.doesNotMatch(html, /<img|data-path|href=/);
   assert.match(html, /\)。/);
+});
+test("signals count rework, rejection and long pauses from the user's own turns",()=>{
+  const base=1700000000, hour=3600;
+  const turns=[
+    {role:"user",text:"做一份报价",at:base},
+    {role:"assistant",text:"初稿",at:base+hour},
+    {role:"user",text:"不对，价格要含税",at:base+2*hour},
+    {role:"assistant",text:"已改",at:base+3*hour},
+    {role:"user",text:"还是不像我要的",at:base+4*hour},
+    {role:"assistant",text:"第三版",at:base+5*hour},
+    {role:"user",text:"可以",at:base+5*hour+72*hour},
+  ];
+  assert.deepEqual(signals(turns),{rounds:4,rework:3,rejects:2,gap:72});
+});
+test("signals ignore assistant text and treat a single clean delivery as no signal",()=>{
+  assert.deepEqual(signals([
+    {role:"user",text:"做一份报价",at:1700000000},
+    {role:"assistant",text:"不对，我重做",at:1700003600},
+  ]),{rounds:1,rework:0,rejects:0,gap:0});
+  assert.deepEqual(signals([]),{rounds:0,rework:0,rejects:0,gap:0});
+});
+test("scan returns numbers only, skips unreadable threads and caps the batch",async ()=>{
+  const ids=Array.from({length:41},(_,i)=>"t"+i);
+  const rpc=async (method,p)=>{
+    if(method==="thread/list") return {data:ids.map(id=>({id,updatedAt:1,preview:id}))};
+    if(p.threadId==="t1") throw Error("gone");
+    return {data:[{id:"turn",startedAt:1700000000,items:[
+      {type:"userMessage",content:[{type:"text",text:"重做"}]},
+      {type:"agentMessage",text:"好了"},
+    ]}]};
+  };
+  const out=await batch(rpc,{action:"scan",ids:ids.slice(0,3)});
+  assert.deepEqual(out.map(x=>x.id),["t0","t2"]);
+  assert.deepEqual(out[0],{id:"t0",rounds:1,rework:0,rejects:1,gap:0});
+  assert.ok(out.every(x=>!("messages" in x)));
+  await assert.rejects(batch(rpc,{action:"scan",ids}),/最多分析 40 条/);
+});
+test("harness sessions split zstd frames, keep only human turns and skip empty ones",()=>{
+  const dir=mkdtempSync(join(tmpdir(),"od-dsh-"));
+  const sess=join(dir,"--D-work--","session-11111111-2222-3333-4444-555555555555");
+  mkdirSync(sess,{recursive:true});
+  const frame=(o)=>zstdCompressSync(Buffer.from(JSON.stringify(o)+"\n"));
+  // 一帧一个事件，模拟追加写入；最后补半帧验证容错。
+  const parts=[
+    frame({type:"session",id:"session-11111111-2222-3333-4444-555555555555",cwd:"D://work",createdAt:1}),
+    frame({type:"session/title",seq:2,time:2,data:{title:"  合并   来源  "}}),
+    frame({type:"user/message",seq:3,time:1700000000000,data:{source:{kind:"user"},content:[{type:"text",text:"做一份报价"}]}}),
+    frame({type:"assistant/message",seq:4,time:1700000001000,data:{turn:1,message:{content:[{type:"reasoning",text:"思考过程"},{type:"text",text:"初稿"}]}}}),
+    frame({type:"user/message",seq:5,time:1700000002000,data:{source:{kind:"runtime-context"},content:[{type:"text",text:"Current runtime context."}]}}),
+    frame({type:"user/message",seq:6,time:1700000003000,data:{source:{kind:"user"},content:[{type:"text",text:"不对"}]}}),
+    Buffer.from([0x28,0xb5,0x2f,0xfd,0x00]),
+  ];
+  writeFileSync(join(sess,"session.v4.jsonl.zstd"),Buffer.concat(parts));
+  const empty=join(dir,"--D-empty--","session-99999999-2222-3333-4444-555555555555");
+  mkdirSync(empty,{recursive:true});
+  writeFileSync(join(empty,"session.v4.jsonl.zstd"),frame({type:"session",id:"session-99999999-2222-3333-4444-555555555555",cwd:"D://empty"}));
+
+  const list=harnessCatalog(dir);
+  assert.equal(list.length,1);
+  assert.deepEqual([list[0].id,list[0].source,list[0].title,list[0].archived],[
+    "session-11111111-2222-3333-4444-555555555555","harness","合并 来源",false,
+  ]);
+  const messages=harnessTranscript(list[0].id,dir);
+  assert.deepEqual(messages.map(m=>[m.role,m.text]),[
+    ["user","做一份报价"],["assistant","初稿"],["user","不对"],
+  ]);
+  assert.equal(messages[0].at,1700000000000);
+  assert.deepEqual(signals(messages),{rounds:2,rework:1,rejects:1,gap:0});
+  rmSync(dir,{recursive:true,force:true});
+});
+test("scan reuses the listed catalog and reads a thread in one page",async ()=>{
+  let listCalls=0,turnCalls=0,seenLimit=0;
+  const rpc=async (method,p)=>{
+    if(method==="thread/list"){listCalls++;return {data:[{id:"a",updatedAt:1000,preview:"甲"}]};}
+    turnCalls++;seenLimit=p.limit;
+    return {data:[{id:"t1",startedAt:1700000000,items:[
+      {type:"userMessage",content:[{type:"text",text:"做报价"}]},
+      {type:"agentMessage",text:"初稿"},
+    ]}]};
+  };
+  const memo={};
+  await batch(rpc,{action:"list"},undefined,memo);
+  assert.equal(listCalls,1);
+  await batch(rpc,{action:"scan",ids:["a"]},undefined,memo);
+  await batch(rpc,{action:"scan",ids:["a"]},undefined,memo);
+  assert.equal(listCalls,1,"分批扫描不应反复重列目录");
+  assert.equal(turnCalls,2);
+  assert.ok(seenLimit>=50,"页长过小会串行往返多次");
+  const fresh={};
+  await batch(rpc,{action:"list"},undefined,fresh);
+  assert.equal(listCalls,2,"刷新列表必须重读");
 });

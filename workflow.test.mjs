@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
-import { envelope } from "./history.js";
+import { envelope, signals } from "./history.js";
 const source = readFileSync(new URL("./client.js", import.meta.url), "utf8");
 const flush = () => new Promise((r) => setTimeout(r, 15));
 function start(test, existing = [], learning) {
@@ -94,7 +94,9 @@ function start(test, existing = [], learning) {
               if (cmd.startsWith("/od-history ")) {
                 const q=JSON.parse(cmd.slice(12));
                 learning.calls.push(q.action);
-                const data=q.action==="list"?learning.rows.map(({id,title,updated})=>({id,title,updated})):learning.rows.find(x=>x.id===q.ids[0]);
+                const data=q.action==="list"?learning.rows.map(({id,title,updated})=>({id,title,updated}))
+                  :q.action==="scan"?learning.rows.filter(x=>q.ids.includes(x.id)).map(x=>({id:x.id,...signals(x.messages||[])}))
+                  :learning.rows.find(x=>x.id===q.ids[0]);
                 return {ok:true,value:{result:{kind:"success",text:JSON.stringify({part:envelope(data,q.key)})}}};
               }
               if (cmd === "/od-models")
@@ -906,7 +908,7 @@ test("encrypted catalog filters recent threads, only selected text reaches Harne
   assert.equal(requests.length,0);
   await click("#expLearn");
   await waitForUI(()=>$('[data-exp="toggle"]'));
-  assert.deepEqual(data.calls,["list","read"]);
+  assert.deepEqual(data.calls,["list","scan","read"]);
   assert.match(requests[0],/请注明样本区间/);
   assert.doesNotMatch(requests[0],/A@example.org/);
   assert.match($("#experienceBody").textContent,/可能已采用/);
@@ -950,4 +952,38 @@ test("imported JSON previews locally and hides progress without revisiting origi
   assert.deepEqual(data.calls,["list"]);
   assert.doesNotMatch(requests[0],/进度消息/);
   assert.equal($("[data-result]").selectedOptions[0].textContent,"AI · 明确认可");
+});
+test("recommendation surfaces rework and rejection with reasons, never auto-selects",async t=>{
+  const stale=Date.now()-12*86400000;
+  const data={seq:0,calls:[],rows:[
+    {id:crypto.randomUUID(),title:"反复返工",updated:stale,messages:[
+      {role:"user",text:"做个海报",at:1700000000},
+      {role:"assistant",text:"初稿",at:1700003600},
+      {role:"user",text:"不对",at:1700007200},
+      {role:"assistant",text:"第二版",at:1700010800},
+      {role:"user",text:"还是不像",at:1700014400},
+      {role:"assistant",text:"第三版",at:1700018000},
+      {role:"user",text:"可以",at:1700021600},
+    ]},
+    {id:crypto.randomUUID(),title:"一次通过",updated:stale,messages:[
+      {role:"user",text:"做个表格",at:1700000000},
+      {role:"assistant",text:"完成",at:1700003600},
+    ]},
+  ],answer:JSON.stringify({outcome:"结果未知",summary:"无",rules:[]})};
+  const {click,$}=start(t,[],data);
+  await click("#entry");await click("#experience");await click('[data-tab="history"]');
+  await waitForUI(()=>$("#historyRows").textContent.includes("返工 3 次"));
+  assert.equal($("#historyRows").querySelectorAll("[data-thread]").length,2);
+  assert.equal($("#historyRows").querySelectorAll(":checked").length,0);
+  assert.match($("#historyRows").textContent,/返工 3 次/);
+  assert.match($("#historyRows").textContent,/否定 2 次/);
+  assert.doesNotMatch($("#historyRows").textContent,/返工 0 次/);
+  await click("#expPick");
+  assert.equal($("#historyRows").querySelectorAll("[data-thread]").length,1);
+  assert.match($("#historyRows").textContent,/反复返工/);
+  assert.doesNotMatch($("#historyRows").textContent,/一次通过/);
+  assert.equal($("#historyRows").querySelectorAll(":checked").length,0);
+  assert.match($("#experienceBody").textContent,/推荐依据返工次数/);
+  await click("#expPick");
+  assert.equal($("#historyRows").querySelectorAll("[data-thread]").length,2);
 });
