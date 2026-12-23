@@ -28,7 +28,8 @@ function start(test, existing = [], learning) {
     files = new Map();
   let send,
     dispose,
-    seq = 0;
+    seq = 0,
+    reviewGate = null;
   w.__ModuleLoader__ = {
     load(m) {
       m.factory().apply({
@@ -50,13 +51,21 @@ function start(test, existing = [], learning) {
             },
             async *follow({ address }) {
               if (address.sessionId.startsWith("learn-")) {
+                if (learning.hold) await new Promise((r) => (learning.release = r));
+                const text = learning.judges
+                  ? learning.judges.shift() ?? ""
+                  : learning.answer;
                 yield {type:"snapshot",records:[
-                  {event:{type:"assistant/message",data:{message:{content:[{type:"text",text:learning.answer}]}}}},
+                  {event:{type:"assistant/message",data:{message:{content:[{type:"text",text}]}}}},
                   {event:{type:"turn/end",data:{reason:"stop"}}},
                 ]};
                 return;
               }
               if (address.sessionId.startsWith("review-")) {
+                if (reviewGate) {
+                  const gate = reviewGate;
+                  await gate;
+                }
                 yield {
                   type: "snapshot",
                   records: [
@@ -85,7 +94,9 @@ function start(test, existing = [], learning) {
               while (true) yield await new Promise((r) => (send = r));
             },
             prompt: async (req) => {
-              requests.push(req.content[0].text);
+              if (learning?.judges && String(req.sessionId).startsWith("learn-"))
+                (learning.prompts ??= []).push(req.content[0].text);
+              else requests.push(req.content[0].text);
               return { ok: true };
             },
           },
@@ -170,13 +181,46 @@ function start(test, existing = [], learning) {
       await flush();
     }
   };
-  return { click, $, state, finish, files, opened, requests, reviews, judgments };
+  const emit = async (event) => {
+    send({ event: { ...event, seq: ++seq } });
+    await flush();
+  };
+  const holdReview = () => {
+    let release;
+    reviewGate = new Promise((r) => (release = r));
+    return () => {
+      const fn = release;
+      reviewGate = null;
+      fn();
+    };
+  };
+  return { click, $, state, finish, files, opened, requests, reviews, judgments, emit, holdReview, window: w };
 }
 
 function chooseEngine($, id) {
   const engine = $("#engine");
   engine.value = id;
   engine.dispatchEvent(new engine.ownerDocument.defaultView.Event("change", { bubbles: true }));
+}
+function typeInto($, selector, value) {
+  const el = $(selector);
+  el.value = value;
+  el.dispatchEvent(new el.ownerDocument.defaultView.Event("input", { bubbles: true }));
+}
+function sampleText(summary, checks = [], question = "方向可以吗？", notDone = "完整制作与最终文件", body = "两行模拟样例\n第二行") {
+  return [
+    "【待决策】",
+    body,
+    "样例摘要：" + summary,
+    ...checks.map((x) => "拟沿用：" + x),
+    "请判断：" + question,
+    "未做：" + notDone,
+  ].join("\n");
+}
+function changeSelect($, selector, value) {
+  const el = $(selector);
+  el.value = value;
+  el.dispatchEvent(new el.ownerDocument.defaultView.Event("change", { bubbles: true }));
 }
 test("WorkBuddy uses an explicit project, keeps its thread and rejects stale answers", async (t) => {
   const { click, $, state, finish, requests, reviews } = start(t);
@@ -422,20 +466,77 @@ test("interrupted project can be checked in its own directory without resubmitti
   assert.equal($("#mode").value, "read");
   assert.equal(requests.length, 0);
 });
-test("vague design starts with sample, confirmed direction unlocks full delivery", async (t) => {
+test("vague design starts with a small trial sample and shows editable proposed standards", async (t) => {
   const { click, $, requests, finish, state } = start(t);
   await click("#entry");
-  $("#task").value = "设计一款品牌海报";
+  typeInto($, "#task", "设计一款品牌海报");
+  assert.equal($("#startMode").value, "demo");
+  assert.match($("#startReason").textContent, /方向|试做|小样/);
   await click("#send");
-  assert.match(requests[0], /本轮只做方向校准/);
+  assert.match(requests[0], /本轮处于试做阶段/);
+  assert.match(requests[0], /拟沿用：/);
   await finish(
-    "【待决策】\n问题：优先突出什么？\n建议：先传达品牌\n选项：品牌\n选项：促销\n偏好：简洁",
+    "【待决策】\n海报主视觉两行样例\n样例摘要：标题旁展示主色与卖点\n拟沿用：每张保留一条有依据的推荐理由\n拟沿用：没有可靠记录时显示未知\n请判断：这两行能否决定先做哪张？\n未做：完整系列与真实素材",
   );
-  await click('[data-choice="0"]');
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(state().trial.candidate.rev, state().rev);
+  assert.match($("#body").textContent, /等你看样 · 第 1 版/);
+  assert.match($("#trialChecks").textContent + $("#trialChecks").innerHTML, /没有可靠记录时显示未知/);
+  assert.equal($("#accept").hidden, true);
+  assert.equal(requests.length, 1);
+});
+
+test("trial Q&A keeps the sample and does not dispatch or bump the version", async (t) => {
+  const learning = { seq: 0, judges: [], prompts: [] };
+  const { click, $, requests, finish, state } = start(t, [], learning);
+  await click("#entry");
+  typeInto($, "#task", "设计一款品牌海报");
   await click("#send");
-  assert.doesNotMatch(requests[1], /本轮只做方向校准/);
-  assert.match(requests[1], /优先突出什么？ → 品牌/);
-  assert.equal(state().preference, "");
+  await finish(
+    "【待决策】\n主视觉两行样例\n样例摘要：标题旁展示主色\n拟沿用：每条保留推荐理由\n请判断：方向可以吗？\n未做：完整系列",
+  );
+  const rev = state().rev, round = state().trial.round;
+  const c = state().trial.candidate;
+  learning.judges.push(JSON.stringify({ candidateRev: c.rev, intent: "discuss", quote: "为什么", changes: [], reason: "先把信息主次分开确认。" }));
+  typeInto($, "#reply textarea", "为什么把这条放前面？");
+  await click("#send");
+  await flush();
+  assert.equal(requests.length, 1);
+  assert.equal(state().trial.round, round);
+  assert.equal(state().rev, rev);
+  assert.equal(state().trial.candidate.rev, c.rev);
+  assert.match($("#trialReply").textContent, /先把信息主次分开确认/);
+  assert.match(learning.prompts[0], /用户本轮原话/);
+  assert.match(learning.prompts[0], /当前试做：第 1 版/);
+});
+
+test("explicit natural-language approval starts full production using only effective standards", async (t) => {
+  const learning = { seq: 0, judges: [], prompts: [] };
+  const { click, $, requests, finish, state } = start(t, [], learning);
+  await click("#entry");
+  typeInto($, "#task", "设计一款品牌海报");
+  await click("#send");
+  await finish(
+    "【待决策】\n第二版样例\n样例摘要：标题旁展示主色\n拟沿用：每条保留推荐理由\n请判断：方向可以吗？\n未做：完整系列",
+  );
+  const c = state().trial.candidate;
+  learning.judges.push(JSON.stringify({ candidateRev: c.rev, intent: "start_full", quote: "就按这版做完，标题短一点", changes: ["标题短一点"], reason: "同意按当前样例完成完整版并修改标题" }));
+  typeInto($, "#reply textarea", "就按这版做完，标题短一点");
+  await click("#send");
+  await flush();
+  assert.equal(requests.length, 2);
+  assert.equal(state().trial.phase, "full");
+  assert.equal(state().trial.confirmed.quote, "就按这版做完，标题短一点");
+  assert.deepEqual(state().trial.confirmed.changes, ["标题短一点"]);
+  const prompt = requests[1];
+  assert.match(prompt, /用户已在试做阶段确认第 1 版样例/);
+  assert.match(prompt, /已确认样例标准（第 1 版）：每条保留推荐理由/);
+  assert.match(prompt, /已确认样例标准（第 1 版）：标题短一点/);
+  assert.doesNotMatch(prompt, /本轮处于试做阶段/);
+  assert.equal(state().running, true);
+  assert.match(state().progress, /正在按第 1 版制作完整版/);
+  // 第一版建议与试做过程要求不进入逐项核验；确认后才能验收。
+  assert.equal($("#accept").hidden, true);
 });
 test("manual review of a legacy delivery cannot trigger execution or acceptance", async (t) => {
   const { click, state, requests, reviews, judgments } = start(t, [
@@ -498,7 +599,7 @@ test("restore legacy receipt, no automatic request, review keeps original decisi
   assert.equal(requests.length, 1);
   assert.equal(state().status, "需复核");
 });
-test("switching engines carries decisions, earlier constraints and previous evidence", async (t) => {
+test("switching engines carries decisions and constraints without previous reply text", async (t) => {
   const { click, $, finish, requests } = start(t);
   await click("#entry");
   $("#task").value = "找资料";
@@ -513,13 +614,9 @@ test("switching engines carries decisions, earlier constraints and previous evid
   $("#reply textarea").value = "先查公开信息";
   await click("#send");
   assert.equal(requests[2].resume, false);
-  for (const phrase of [
-    "不能联系供应商",
-    "华北",
-    "先查公开信息",
-    "缺少本地价格表",
-  ])
+  for (const phrase of ["不能联系供应商", "华北", "先查公开信息"])
     assert.ok(requests[2].text.includes(phrase));
+  assert.equal(requests[2].text.includes("缺少本地价格表"), false);
 });
 test("two decisions, same thread, missing deliverable, repair, changed file blocks acceptance", async (t) => {
   const { click, $, state, finish, files, requests } = start(t);
@@ -581,6 +678,7 @@ test("local instruction preserves quality, isolated review rejects false success
     start(t);
   await click("#entry");
   $("#task").value = "设计一套鼠标指针";
+  changeSelect($, "#startMode", "direct");
   $("#engine").value = "codex";
   $("#engine").dispatchEvent(
     new ($("#engine").ownerDocument.defaultView.Event)("change"),
@@ -613,18 +711,21 @@ test("local instruction preserves quality, isolated review rejects false success
   assert.equal(state().status, "待验收");
   assert.match($("#body").textContent, /独立评审/);
 });
-test("direction preview cannot be skipped, Harness does not share by default", async (t) => {
+test("direction preview cannot be skipped, a premature 待验收 stays a trial sample", async (t) => {
   const { click, $, finish, state, reviews, requests } = start(t);
   await click("#entry");
   $("#task").value = "设计";
-  $("#sample").checked = true;
+  changeSelect($, "#startMode", "demo");
   $("#auto").checked = false;
   await click("#send");
-  assert.match(requests[0], /本轮只做方向校准/);
-  await finish("【待验收】全部完成");
-  assert.equal(state().status, "需复核");
+  assert.match(requests[0], /本轮处于试做阶段/);
+  // 即使模型误报待验收，也不能进入验收、独立评审或返工。
+  await finish("【待验收】全部完成\n样例摘要：一版草图\n拟沿用：保持当前方向\n请判断：方向可以吗？\n未做：完整制作");
+  assert.notEqual(state().status, "待验收");
+  assert.equal(state().trial.phase, "trial");
   assert.equal(reviews.length, 0);
-  assert.match($("#body").textContent, /方向样例/);
+  assert.match($("#body").textContent, /仍在试做，请确认方向/);
+  assert.equal($("#accept").hidden, true);
 });
 
 test("desktop file cards use verified paths, separate reveal and never launch scripts", async (t) => {
@@ -986,4 +1087,1794 @@ test("recommendation surfaces rework and rejection with reasons, never auto-sele
   assert.match($("#experienceBody").textContent,/推荐依据返工次数/);
   await click("#expPick");
   assert.equal($("#historyRows").querySelectorAll("[data-thread]").length,2);
+});
+
+test("start-mode auto suggestions cover simple fixes, explicit demo, rules and creative batches without changing review settings", async (t) => {
+  const { click, $ } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "把这份说明里的错别字改一下");
+  assert.equal($("#startMode").value, "direct");
+  typeInto($, "#task", "只做一个 Demo");
+  assert.equal($("#startMode").value, "direct");
+  typeInto($, "#task", "梳理退款结算规则，跨月退款算哪个月");
+  assert.equal($("#startMode").value, "brief");
+  assert.match($("#startReason").textContent, /口径|规则/);
+  typeInto($, "#task", "设计一套品牌海报和配套视觉");
+  assert.equal($("#startMode").value, "demo");
+  assert.match($("#startReason").textContent, /小样|方向/);
+  typeInto($, "#task", "改进工作经验里的历史推荐，让我一眼就知道哪段对话最值得复盘");
+  assert.equal($("#startMode").value, "demo");
+  const level = $("#level").value, judge = $("#judge").checked;
+  changeSelect($, "#startMode", "brief");
+  assert.match($("#startReason").textContent, /手动/);
+  assert.equal($("#level").value, level);
+  assert.equal($("#judge").checked, judge);
+  // 手选与文字明显冲突时提示核对
+  typeInto($, "#task", "先给我看，确认后再做");
+  assert.doesNotMatch($("#startReason").textContent, /不一致/);
+  changeSelect($, "#startMode", "direct");
+  assert.match($("#startReason").textContent, /不一致/);
+  assert.equal($("#level").value, level);
+});
+
+test("manual brief respects lightweight level and trial never checks final files or calls review", async (t) => {
+  const { click, $, state, requests, reviews, finish } = start(t);
+  await click("#entry");
+  $("#task").value = "撰写年度调研报告";
+  $("#criteria").value = "文件：报告.pdf";
+  changeSelect($, "#level", "轻量");
+  changeSelect($, "#startMode", "brief");
+  $("#judge").checked = false;
+  await click("#send");
+  assert.match(requests[0], /起步方式：先看说明/);
+  assert.match(requests[0], /边界输入/);
+  assert.equal(state().trial.kind, "brief");
+  assert.equal(state().level, "轻量");
+  await finish(
+    sampleText("口径说明", ["按正常输入口径处理"], "这个口径可以吗？", "完整报告与 报告.pdf"),
+  );
+  await flush();
+  assert.equal(state().trial.phase, "trial");
+  assert.notEqual(state().status, "需复核");
+  assert.notEqual(state().status, "待验收");
+  assert.equal(state().audit?.gaps?.length || 0, 0);
+  assert.equal(requests.length, 1);
+  assert.equal(reviews.length, 0);
+  assert.equal($("#accept").hidden, true);
+  assert.doesNotMatch($("#body").textContent, /缺核验依据|缺少交付链接/);
+});
+
+test("selecting a trial option continues trial without a judge call", async (t) => {
+  const learning = { seq: 0, judges: [], prompts: [] };
+  const { click, $, state, requests, finish } = start(t, [], learning);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  await click("#send");
+  await finish(
+    "【待决策】\n模拟样例\n问题：先看哪版方向？\n建议：品牌优先\n选项：品牌\n选项：促销\n样例摘要：主视觉样例\n拟沿用：保留主色\n请判断：方向可以吗？\n未做：整套",
+  );
+  await flush();
+  assert.equal(state().trial.candidate.checks[0], "保留主色");
+  await click('[data-choice="1"]');
+  await click("#send");
+  assert.equal(learning.prompts.length, 0);
+  assert.equal(requests.length, 2);
+  assert.equal(state().trial.round, 2);
+  assert.match(requests[1], /本轮处于试做阶段/);
+  assert.match(requests[1], /先看哪版方向？ → 促销/);
+  assert.deepEqual(state().orders || [], []);
+  assert.equal(state().trial.confirmed, null);
+});
+
+test("Ctrl+Enter sends trial feedback through the trial-only path without entering orders", async (t) => {
+  const learning = { seq: 0, judges: [], prompts: [] };
+  const app = start(t, [], learning);
+  const { click, $, state, requests, finish, window: w } = app;
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  await click("#send");
+  await finish(sampleText("标题样例", ["标题旁展示采用状态"], "这版方向可以吗？"));
+  await flush();
+  const c = state().trial.candidate;
+  learning.judges.push(JSON.stringify({ candidateRev: c.rev, intent: "revise_trial", quote: "再换个例子", changes: [], reason: "用户要求继续试做" }));
+  typeInto($, "#reply textarea", "先别做整套，再换个例子看看");
+  $("#reply textarea").dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }));
+  await flush();
+  await flush();
+  assert.equal(requests.length, 2);
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(state().trial.round, 2);
+  assert.equal(state().trial.confirmed, null);
+  assert.deepEqual(state().orders || [], []);
+  assert.match(requests[1], /本轮处于试做阶段/);
+  assert.match(requests[1], /先别做整套，再换个例子看看/);
+  assert.equal(requests[1].includes("照这个把整个列表做完"), false);
+  assert.match(learning.prompts[0], /标题旁展示采用状态/);
+  assert.match(learning.prompts[0], /这版方向可以吗？/);
+  assert.match(learning.prompts[0], /先别做整套，再换个例子看看/);
+});
+
+test("v1 rejected, v2 approved with a change, rapid double click sends exactly one full delegation", async (t) => {
+  const learning = { seq: 0, judges: [], prompts: [] };
+  const { click, $, state, requests, finish } = start(t, [], learning);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  await click("#send");
+  await finish(sampleText("第一版", ["第1版建议：按返工次数排序", "每条保留推荐理由"], "第一版方向可以吗？"));
+  await flush();
+  let c = state().trial.candidate;
+  learning.judges.push(JSON.stringify({ candidateRev: c.rev, intent: "revise_trial", quote: "换个例子", changes: [], reason: "否定第一版" }));
+  typeInto($, "#reply textarea", "还是不对，换个例子");
+  await click("#send");
+  await flush();
+  assert.equal(requests.length, 2);
+  assert.equal(state().trial.round, 2);
+  await finish(sampleText("第二版", ["标题旁能看出是否采用"], "这版标题和排序可以吗？"));
+  await flush();
+  c = state().trial.candidate;
+  learning.judges.push(JSON.stringify({ candidateRev: c.rev, intent: "start_full", quote: "就按这版做完，标题短一点", changes: ["标题短一点"], reason: "认可第二版并要求标题更短" }));
+  typeInto($, "#reply textarea", "就按这版做完，标题短一点");
+  $("#send").click();
+  $("#send").click();
+  await flush();
+  await flush();
+  assert.equal(requests.length, 3);
+  assert.equal(state().trial.phase, "full");
+  assert.equal(state().trial.confirmed.round, 2);
+  assert.deepEqual(state().trial.confirmed.checks, ["标题旁能看出是否采用", "标题短一点"]);
+  const fullPrompt = requests[2];
+  assert.match(fullPrompt, /已确认样例标准（第 2 版）：标题旁能看出是否采用/);
+  assert.match(fullPrompt, /已确认样例标准（第 2 版）：标题短一点/);
+  assert.doesNotMatch(fullPrompt, /第1版建议：按返工次数排序/);
+  assert.doesNotMatch(fullPrompt, /还是不对，换个例子/);
+  const fullDispatches = requests.filter((x) => typeof x === "string" && !x.includes("本轮处于试做阶段"));
+  assert.equal(fullDispatches.length, 1);
+  assert.match(learning.prompts[1], /这版标题和排序可以吗？/);
+  assert.match(learning.prompts[1], /标题旁能看出是否采用/);
+});
+
+async function openTrial(t, question = "这版方向可以吗？", checks = ["保留理由"]) {
+  const learning = { seq: 0, judges: [], prompts: [] };
+  const app = start(t, [], learning);
+  await app.click("#entry");
+  typeInto(app.$, "#task", "设计品牌海报");
+  await app.click("#send");
+  await app.finish(sampleText("样例摘要", checks, question));
+  await waitForUI(() => app.state().trial?.candidate?.rev === app.state().rev);
+  return { ...app, learning };
+}
+
+test("short affirmative follows the previous question scope; partial or hold wording cannot start full", async (t) => {
+  const local = await openTrial(t, "这版标题这样写可以吗？");
+  local.learning.judges.push(JSON.stringify({ candidateRev: local.state().trial.candidate.rev, intent: "clarify", quote: "可以", changes: [], reason: "只认可标题，还是按这版做完整版？" }));
+  typeInto(local.$, "#reply textarea", "可以");
+  await local.click("#send");
+  await flush();
+  assert.equal(local.requests.length, 1);
+  assert.equal(local.state().trial.phase, "trial");
+  assert.equal(local.state().trial.round, 1);
+  assert.equal(local.state().trial.reply.intent, "clarify");
+  assert.match(local.$("#trialReply").textContent, /只认可标题/);
+  assert.match(local.learning.prompts[0], /这版标题这样写可以吗？/);
+  assert.match(local.learning.prompts[0], /上一问范围/);
+
+  const full = await openTrial(t, "按这版把剩余 20 条全部做完吗？");
+  full.learning.judges.push(JSON.stringify({ candidateRev: full.state().trial.candidate.rev, intent: "start_full", quote: "可以", changes: [], reason: "上一问明确询问全量开工" }));
+  typeInto(full.$, "#reply textarea", "可以");
+  await full.click("#send");
+  await flush();
+  assert.equal(full.requests.length, 2);
+  assert.equal(full.state().trial.phase, "full");
+  assert.equal(full.state().trial.confirmed.quote, "可以");
+
+  const guard = await openTrial(t, "这版方向可以吗？");
+  const rev = guard.state().trial.candidate.rev;
+  guard.learning.judges.push(JSON.stringify({ candidateRev: rev, intent: "start_full", quote: "可以", changes: [], reason: "错误判为开工" }));
+  typeInto(guard.$, "#reply textarea", "可以，但先别做");
+  await guard.click("#send");
+  await flush();
+  assert.equal(guard.requests.length, 1);
+  assert.equal(guard.state().trial.phase, "trial");
+  assert.equal(guard.state().trial.confirmed, null);
+  assert.match(guard.state().trial.judgeError, /并未同意/);
+  assert.equal(guard.$("#reply textarea").value, "可以，但先别做");
+
+  guard.learning.judges.push(JSON.stringify({ candidateRev: rev, intent: "start_full", quote: "可以", changes: [], reason: "错误判为开工" }));
+  typeInto(guard.$, "#reply textarea", "这里可以，其他地方我还没看");
+  await guard.click("#send");
+  await flush();
+  assert.equal(guard.requests.length, 1);
+  assert.equal(guard.state().trial.phase, "trial");
+  assert.equal(guard.state().trial.confirmed, null);
+  assert.equal(guard.$("#reply textarea").value, "这里可以，其他地方我还没看");
+});
+
+test("pause, malformed, stale and sample-quoted judgments retain the candidate until a valid retry", async (t) => {
+  const app = await openTrial(t);
+  const c = app.state().trial.candidate;
+  app.learning.judges.push(JSON.stringify({ candidateRev: c.rev, intent: "pause", quote: "先放放", changes: [], reason: "" }));
+  typeInto(app.$, "#reply textarea", "先放放");
+  await app.click("#send");
+  await flush();
+  assert.equal(app.requests.length, 1);
+  assert.equal(app.state().trial.paused, true);
+  assert.equal(app.state().trial.reply.intent, "pause");
+  assert.equal(app.state().trial.round, 1);
+  assert.equal(app.$("#reply textarea").value, "");
+
+  app.learning.judges.push("这不是 JSON");
+  typeInto(app.$, "#reply textarea", "换个更简洁的例子");
+  await app.click("#send");
+  await flush();
+  assert.equal(app.requests.length, 1);
+  assert.match(app.state().trial.judgeError, /格式|判读/);
+  assert.equal(app.$("#reply textarea").value, "换个更简洁的例子");
+  assert.equal(app.state().trial.candidate.rev, c.rev);
+
+  app.learning.judges.push(JSON.stringify({ candidateRev: c.rev - 1, intent: "revise_trial", quote: "换个更简洁的例子", changes: [], reason: "" }));
+  await app.click("#send");
+  await flush();
+  assert.equal(app.requests.length, 1);
+  assert.match(app.state().trial.judgeError, /旧版本/);
+  assert.equal(app.$("#reply textarea").value, "换个更简洁的例子");
+
+  app.learning.judges.push(JSON.stringify({ candidateRev: c.rev, intent: "start_full", quote: "样例摘要", changes: [], reason: "引用了样例字段" }));
+  await app.click("#send");
+  await flush();
+  assert.equal(app.requests.length, 1);
+  assert.match(app.state().trial.judgeError, /原话/);
+  assert.equal(app.state().trial.phase, "trial");
+  assert.equal(app.$("#reply textarea").value, "换个更简洁的例子");
+
+  app.learning.judges.push(JSON.stringify({ candidateRev: c.rev, intent: "revise_trial", quote: "换个更简洁的例子", changes: [], reason: "继续试做" }));
+  await app.click("#send");
+  await flush();
+  assert.equal(app.requests.length, 2);
+  assert.equal(app.state().trial.round, 2);
+  assert.equal(app.state().trial.candidate, null);
+  assert.equal(app.state().trial.history.at(-1).rev, c.rev);
+  assert.ok(app.state().trial.feedback.includes("换个更简洁的例子"));
+  assert.equal(app.$("#reply textarea").value, "");
+});
+
+test("judging shows progress and can be stopped without losing input", async (t) => {
+  const app = await openTrial(t);
+  app.learning.judges.push(JSON.stringify({ candidateRev: app.state().trial.candidate.rev, intent: "revise_trial", quote: "换个例子", changes: [], reason: "" }));
+  app.learning.hold = true;
+  typeInto(app.$, "#reply textarea", "换个例子");
+  await app.click("#send");
+  await waitForUI(() => typeof app.learning.release === "function");
+  assert.match(app.$("#body").textContent, /正在理解反馈/);
+  assert.equal(app.$("#stop").hidden, false);
+  assert.equal(app.$("#stop").textContent, "停止判读");
+  await app.click("#stop");
+  app.learning.release();
+  await flush();
+  await flush();
+  assert.equal(app.requests.length, 1);
+  assert.equal(app.state().trial.round, 1);
+  assert.equal(app.state().trial.phase, "trial");
+  assert.equal(app.$("#reply textarea").value, "换个例子");
+  assert.match(app.state().trial.judgeError, /已停止|超时/);
+});
+
+test("sample files are verified, changed files block confirmation until re-confirmed", async (t) => {
+  const learning = { seq: 0, judges: [], prompts: [] };
+  const { click, $, state, requests, finish, files } = start(t, [], learning);
+  files.set("样例.png", { bytes: 100, version: 1 });
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  await click("#send");
+  await finish(sampleText("一张模拟样图", ["保留样图布局"], "这版布局可以吗？", "全套与真实素材", "![样例](./样例.png)\n这是模拟样例内容"));
+  await waitForUI(() => state().trial?.candidate?.files?.length === 1);
+  assert.deepEqual(state().trial.candidate.files[0].path, "样例.png");
+  assert.equal(state().trial.candidate.files[0].version, 1);
+  files.set("样例.png", { bytes: 120, version: 2 });
+  learning.judges.push(JSON.stringify({ candidateRev: state().trial.candidate.rev, intent: "start_full", quote: "照这版做完", changes: [], reason: "确认" }));
+  typeInto($, "#reply textarea", "照这版做完");
+  await click("#send");
+  await flush();
+  assert.equal(requests.length, 1);
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(state().trial.confirmed, null);
+  assert.match(state().trial.judgeError, /变化|重新/);
+  assert.equal($("#reply textarea").value, "照这版做完");
+  assert.equal(state().trial.candidate.files[0].version, 2);
+  learning.judges.push(JSON.stringify({ candidateRev: state().trial.candidate.rev, intent: "start_full", quote: "照这版做完", changes: [], reason: "重新查看后确认" }));
+  await click("#send");
+  await flush();
+  assert.equal(requests.length, 2);
+  assert.equal(state().trial.phase, "full");
+  assert.equal(state().trial.confirmed.checks[0], "保留样图布局");
+});
+
+test("file-only sample with a missing link asks for a sample replacement instead of starting full", async (t) => {
+  const learning = { seq: 0, judges: [], prompts: [] };
+  const { click, $, state, requests, finish } = start(t, [], learning);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  await click("#send");
+  await finish(sampleText("样图说明", ["保留布局"], "这版可以吗？", "全套", "![缺失](./missing.png)"));
+  await waitForUI(() => (state().trial?.candidate?.gaps?.length || 0) > 0);
+  assert.match(state().trial.candidate.gaps.join(""), /不存在|为空|缺少/);
+  assert.match($("#body").textContent, /补样|不存在|为空/);
+  learning.judges.push(JSON.stringify({ candidateRev: state().trial.candidate.rev, intent: "start_full", quote: "做完", changes: [], reason: "误判开工" }));
+  typeInto($, "#reply textarea", "做完");
+  await click("#send");
+  await flush();
+  // 只看到问题/空链接时，回答后继续出样，不视为开工，也不留作确认。
+  assert.equal(requests.length, 2);
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(state().trial.confirmed, null);
+  assert.equal(state().trial.round, 2);
+  assert.match(requests[1], /本轮处于试做阶段/);
+  assert.ok(state().trial.feedback.includes("做完"));
+});
+
+test("native tool approval inside a trial never triggers start or confirmation", async (t) => {
+  const { click, $, state, requests, emit, finish } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  await click("#send");
+  assert.equal(requests.length, 1);
+  await emit({ type: "approval/asked" });
+  assert.equal(state().native, true);
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(state().trial.confirmed, null);
+  assert.match($("#body").textContent, /请在原会话回答/);
+  await emit({ type: "approval/decided" });
+  await finish(sampleText("样例摘要", ["保留理由"], "方向可以吗？"));
+  await waitForUI(() => state().trial.candidate);
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(state().trial.confirmed, null);
+  assert.equal(requests.length, 1);
+});
+
+test("switching to Codex during a trial lets Codex judge the reply and carries only confirmed text forward", async (t) => {
+  const { click, $, state, requests, reviews, judgments, finish } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  await click("#send");
+  await finish(sampleText("样例摘要", ["保留理由"], "这版方向可以吗？"));
+  await waitForUI(() => state().trial?.candidate?.rev === state().rev);
+  const c = state().trial.candidate;
+  changeSelect($, "#engine", "codex");
+  judgments.push(JSON.stringify({ candidateRev: c.rev, intent: "start_full", quote: "照这版做完", changes: [], reason: "同意" }));
+  typeInto($, "#reply textarea", "照这版做完");
+  await click("#send");
+  await waitForUI(() => state().trial?.phase === "full");
+  assert.equal(requests.length, 2);
+  assert.equal(reviews.length, 1);
+  assert.match(reviews[0].text, /试做反馈判读员/);
+  assert.equal(reviews[0].write, false);
+  assert.equal(reviews[0].resume, false);
+  const full = requests[1];
+  assert.equal(full.write, true);
+  assert.equal(full.resume, false);
+  assert.match(full.text, /已确认样例标准（第 1 版）：保留理由/);
+  assert.doesNotMatch(full.text, /两行模拟样例/);
+  assert.doesNotMatch(full.text, /未做：完整制作/);
+  assert.equal(state().engine, "codex");
+});
+
+test("WorkBuddy manual relay keeps trial stage and adds one manual judge round without calling any model", async (t) => {
+  const { click, $, state, requests, reviews, finish } = start(t);
+  await click("#entry");
+  $("#task").value = "整理历史清单";
+  $("#cwd").value = "D:/work";
+  changeSelect($, "#startMode", "demo");
+  chooseEngine($, "workbuddy");
+  await click("#manualDesktop");
+  await click("#send");
+  assert.equal(requests.length, 0);
+  assert.equal(state().status, "待转交");
+  assert.equal(state().trial.phase, "trial");
+  const first = state().desktopRuns.workbuddy;
+  assert.ok(first && first.receipt);
+  assert.match($("#desktopPacket").value, /本轮处于试做阶段/);
+  assert.ok($("#desktopPacket").value.endsWith(first.receipt));
+  // 贴回试做执行结果
+  $("#desktopReply").value =
+    sampleText("手动样例摘要", ["手动保留理由"], "这版可以吗？") + "\n" + first.receipt;
+  await click("#importDesktop");
+  await waitForUI(() => state().trial?.candidate?.summary === "手动样例摘要");
+  assert.notEqual(state().status, "待验收");
+  // 用户自然语言回复 → 生成单独判读包，不调用模型
+  typeInto($, "#reply textarea", "就按这版做完");
+  await click("#send");
+  await waitForUI(() => state().trial?.judgeRelay);
+  assert.equal(requests.length, 0);
+  assert.equal(reviews.length, 0);
+  assert.equal(state().status, "待转交");
+  const relay = state().trial.judgeRelay;
+  assert.match(relay.receipt, /^OD-JR-/);
+  const judgePacket = $("#trialJudgePacket").value;
+  assert.match(judgePacket, /试做反馈判读员/);
+  assert.match(judgePacket, /就按这版做完/);
+  assert.doesNotMatch(judgePacket, /D:.work/);
+  // 判读回合不能当成交付导入：执行包入口隐藏，专用判读入口拒绝错误回执
+  assert.equal($("#desktopReply"), null);
+  assert.equal($("#importDesktop"), null);
+  const c = state().trial.candidate;
+  const decision = { candidateRev: c.rev, intent: "start_full", quote: "就按这版做完", changes: [], reason: "确认按这版完成" };
+  $("#trialJudgeReply").value = JSON.stringify(decision) + "\nOD-R-wrong";
+  await click("#importTrialJudge");
+  await flush();
+  assert.match($("#err").textContent, /末行|完整判读回复/);
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(requests.length, 0);
+  // 贴回判读决定 → 才生成下一轮完整制作委派包（新回执、同对话标签）
+  $("#trialJudgeReply").value = JSON.stringify(decision) + "\n" + relay.receipt;
+  await click("#importTrialJudge");
+  await waitForUI(() => state().trial?.phase === "full");
+  assert.equal(requests.length, 0);
+  assert.equal(reviews.length, 0);
+  const next = state().desktopRuns.workbuddy;
+  assert.equal(next.tag, first.tag);
+  assert.notEqual(next.receipt, first.receipt);
+  assert.equal(state().status, "待转交");
+  assert.equal(state().trial.confirmed.checks[0], "手动保留理由");
+  const packet = $("#desktopPacket").value;
+  assert.match(packet, /用户已确认第 1 版样例/);
+  assert.match(packet, /已确认样例标准（第 1 版）：手动保留理由/);
+  assert.ok(packet.endsWith(next.receipt));
+  // 旧回执失效
+  $("#desktopReply").value = "【待验收】x\n" + first.receipt;
+  await click("#importDesktop");
+  assert.match($("#err").textContent, /末行/);
+  await finish("【待验收】占位");
+});
+
+test("Doubao text mode trial keeps paths out and manual feedback uses a relay with zero model calls", async (t) => {
+  const { click, $, state, requests, reviews, finish } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  $("#cwd").value = "D:/secret";
+  chooseEngine($, "doubao");
+  assert.equal($("#useProject").checked, false);
+  await click("#send");
+  assert.equal(requests.length, 1);
+  const sent = requests[0];
+  assert.match(sent, /本轮处于试做阶段/);
+  assert.doesNotMatch(sent, /D:.secret/);
+  assert.doesNotMatch(sent, /\.only-decide\/trial/);
+  const receipt = state().desktopRuns.doubao.receipt;
+  await finish(sampleText("豆包样例", ["保留理由"], "这版可以吗？") + "\n" + receipt, "success", "cua_run_code");
+  await waitForUI(() => state().trial?.candidate);
+  assert.equal(state().trial.phase, "trial");
+  $("#manualDesktop").checked = true;
+  typeInto($, "#reply textarea", "照这版做完");
+  await click("#send");
+  await waitForUI(() => state().trial?.judgeRelay);
+  assert.equal(requests.length, 1);
+  assert.equal(reviews.length, 0);
+  assert.equal(state().status, "待转交");
+  assert.doesNotMatch(state().trial.judgeRelay.packet, /D:.secret/);
+  assert.match($("#trialJudgePacket").value, /照这版做完/);
+});
+
+test("Doubao auto trial judge labels the turn as judgment, validates once and dispatches execution with a new receipt", async (t) => {
+  const { click, $, state, requests, reviews, finish, emit } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  chooseEngine($, "doubao");
+  await click("#send");
+  assert.equal(requests.length, 1);
+  const receipt = state().desktopRuns.doubao.receipt;
+  await finish(sampleText("自动样例", ["自动保留理由"], "这版可以吗？") + "\n" + receipt, "success", "cua_run_code");
+  await waitForUI(() => state().trial?.candidate);
+  typeInto($, "#reply textarea", "照这版做完");
+  await click("#send");
+  await waitForUI(() => state().trial?.autoJudge);
+  assert.equal(requests.length, 2);
+  assert.equal(reviews.length, 0);
+  const judgePrompt = requests[1];
+  assert.match(judgePrompt, /判读转交/);
+  assert.doesNotMatch(judgePrompt, /D:.secret/);
+  assert.equal(state().running, true);
+  assert.equal(state().trial.phase, "trial");
+  const aj = state().trial.autoJudge;
+  assert.match(judgePrompt, new RegExp(aj.receipt));
+  const c = state().trial.candidate;
+  const decision = JSON.stringify({ candidateRev: c.rev, intent: "start_full", quote: "照这版做完", changes: [], limits: [], reason: "同意" });
+  await emit({ type: "turn/start" });
+  await emit({ type: "tool/call", data: { name: "cua_run_code" } });
+  await emit({ type: "tool/result", data: {} });
+  await emit({ type: "assistant/message", data: { message: { content: [{ type: "text", text: decision + "\n" + aj.receipt }] } } });
+  await emit({ type: "turn/end", data: { reason: "stop" } });
+  await waitForUI(() => state().trial?.phase === "full");
+  assert.equal(state().trial.confirmed.checks[0], "自动保留理由");
+  assert.equal(requests.length, 3);
+  const newRun = state().desktopRuns.doubao;
+  assert.notEqual(newRun.receipt, receipt);
+  assert.equal(state().trial.autoJudge, undefined);
+  await finish("【待验收】占位");
+});
+
+test("read-only blocked task transferred to a new delegation preserves confirmed phase and standards", async (t) => {
+  const source = {
+    id: "original", title: "分析首页", engine: "codex", write: false, bound: true,
+    cwd: "D:/stats", criteria: "列出表格", limits: "不外发", orders: ["分省统计"],
+    model: "a", effort: "high", reviewModel: "b", reviewEffort: "high",
+    status: "受阻", answer: "【受阻】approval request failed", log: [], seq: 5,
+    trial: {
+      kind: "demo", phase: "full", round: 1,
+      candidate: { rev: 1, summary: "旧样例", checks: ["保留理由"], question: "", notDone: "", files: [], gaps: [] },
+      feedback: [], confirmed: {
+        round: 1, rev: 1, kind: "demo", summary: "旧样例", checks: ["保留理由"], limits: [],
+        body: "旧样例正文", quote: "照这版做完", changes: [], reason: "", directions: [],
+        input: "照这版做完", at: 1, engine: "codex", history: [],
+      },
+    },
+  };
+  const { click, $, state, requests } = start(t, [source]);
+  await click("#entry");
+  await click("#retryApproval");
+  assert.equal($("#startMode").value, "direct");
+  assert.match($("#startReason").textContent, /沿用原任务已确认/);
+  await click("#send");
+  assert.equal(requests.length, 1);
+  assert.notEqual(state().id, "original");
+  assert.equal(state().trial.phase, "full");
+  assert.deepEqual(state().trial.confirmed.checks, ["保留理由"]);
+  for (const text of ["分析首页", "列出表格", "不外发", "分省统计", "已确认样例标准（第 1 版）：保留理由"])
+    assert.ok(requests[0].text.includes(text), text);
+  assert.equal(source.trial.confirmed.checks.length, 1);
+});
+
+test("legacy sample task resumes as trial with its saved reply; directionsSet-only task does not fabricate confirmation", async (t) => {
+  const legacy = {
+    id: "work", engine: "harness", title: "旧样例任务", sample: true, seq: 1,
+    status: "待验收", answer: sampleText("旧摘要", ["旧标准"], "旧问题"), log: [],
+  };
+  const { click, $, state, requests } = start(t, [legacy]);
+  await click("#entry");
+  await waitForUI(() => state().trial?.candidate);
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(state().trial.candidate.summary, "旧摘要");
+  assert.deepEqual(state().trial.candidate.checks, ["旧标准"]);
+  assert.notEqual(state().status, "待验收");
+  assert.equal(requests.length, 0);
+  assert.equal($("#accept").hidden, true);
+  assert.match($("#body").textContent, /等你看样 · 第 1 版/);
+
+  const directions = {
+    id: "work", engine: "harness", title: "旧方向任务", directionsSet: true, seq: 1,
+    status: "待决策", answer: "旧回复", log: [],
+  };
+  const app2 = start(t, [directions]);
+  await app2.click("#entry");
+  await flush();
+  assert.equal(app2.state().trial.phase, "full");
+  assert.equal(app2.state().trial.confirmed, null);
+  assert.doesNotMatch(app2.$("#body").textContent, /等你看样/);
+  typeInto(app2.$, "#reply textarea", "补充一条");
+  await app2.click("#send");
+  assert.equal(app2.requests.length, 1);
+  assert.doesNotMatch(app2.requests[0], /本轮处于试做阶段/);
+  assert.doesNotMatch(app2.requests[0], /已确认样例标准/);
+  assert.equal(app2.state().trial.confirmed, null);
+});
+
+test("accepted trial task can be reopened for fine-tuning and keeps confirmed standards", async (t) => {
+  const app = await openTrial(t, "这版方向可以吗？", ["保留理由"]);
+  app.learning.judges.push(JSON.stringify({ candidateRev: app.state().trial.candidate.rev, intent: "start_full", quote: "照这版做完", changes: [], reason: "同意" }));
+  typeInto(app.$, "#reply textarea", "照这版做完");
+  await app.click("#send");
+  await waitForUI(() => app.state().trial?.phase === "full");
+  await app.finish(
+    "【待验收】\n清单完成\n核验 1：通过｜目标已核对\n核验 2：通过｜保留理由\n目的：确认海报方向\n标杆：同类品牌海报\n检视：核对样例与交付\n局限：无",
+  );
+  await waitForUI(() => app.state().status === "待验收");
+  await app.click("#accept");
+  await waitForUI(() => app.state().done === true);
+  await app.click("#accept");
+  assert.equal(app.state().done, false);
+  typeInto(app.$, "#reply textarea", "补充两条理由示例");
+  await app.click("#send");
+  await flush();
+  assert.equal(app.requests.length, 3);
+  assert.match(app.requests[2], /已确认样例标准（第 1 版）：保留理由/);
+  assert.match(app.requests[2], /补充两条理由示例/);
+  assert.deepEqual(app.state().trial.confirmed.checks, ["保留理由"]);
+});
+
+test("localStorage save failure rolls back confirmation and keeps input without dispatching", async (t) => {
+  const app = await openTrial(t, "这版可以吗？", ["保留理由"]);
+  const c = app.state().trial.candidate;
+  app.learning.judges.push(JSON.stringify({ candidateRev: c.rev, intent: "start_full", quote: "照这版做完", changes: [], reason: "同意" }));
+  typeInto(app.$, "#reply textarea", "照这版做完");
+  Object.defineProperty(app.window.Storage.prototype, "setItem", {
+    configurable: true,
+    value() { throw new Error("quota"); },
+  });
+  await app.click("#send");
+  await flush();
+  assert.equal(app.requests.length, 1);
+  assert.equal(app.state().trial.phase, "trial");
+  assert.equal(app.state().trial.confirmed, null);
+  assert.equal(app.$("#reply textarea").value, "照这版做完");
+  assert.match(app.$("#trialJudgeError").textContent, /保存失败/);
+  assert.match(app.$("#err").textContent, /空间不足|保存/);
+  assert.equal(app.$("#accept").hidden, true);
+});
+
+test("standards edited or deleted in the trial card are saved as drafts and used at confirmation", async (t) => {
+  const app = await openTrial(t, "这版可以吗？", ["标准一", "标准二"]);
+  assert.equal(app.requests.length, 1);
+  const first = app.$('[data-check="0"]');
+  first.value = "标准一改";
+  first.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+  await app.click('[data-del-check="1"]');
+  assert.equal(app.requests.length, 1);
+  assert.deepEqual(app.state().trial.candidate.checks, ["标准一改"]);
+  app.learning.judges.push(JSON.stringify({ candidateRev: app.state().trial.candidate.rev, intent: "start_full", quote: "照这版做完", changes: [], reason: "同意" }));
+  typeInto(app.$, "#reply textarea", "照这版做完");
+  await app.click("#send");
+  await flush();
+  assert.equal(app.requests.length, 2);
+  assert.equal(app.state().trial.confirmed.checks.length, 1);
+  assert.equal(app.state().trial.confirmed.checks[0], "标准一改");
+});
+
+test("new hard limits from revise feedback persist across the next draft and are not duplicated in checks", async (t) => {
+  const app = await openTrial(t, "这版可以吗？", ["旧标准"]);
+  const c = app.state().trial.candidate;
+  app.learning.judges.push(JSON.stringify({ candidateRev: c.rev, intent: "revise_trial", quote: "再换个例子，只用模拟数据", changes: [], limits: ["只用模拟数据"], reason: "换例并新增硬限制" }));
+  typeInto(app.$, "#reply textarea", "再换个例子，只用模拟数据");
+  await app.click("#send");
+  await flush();
+  assert.equal(app.requests.length, 2);
+  assert.deepEqual(app.state().trial.limits, ["只用模拟数据"]);
+  assert.match(app.requests[1], /本次限制（从提出时起始终生效）：\n- 只用模拟数据/);
+  await app.finish(sampleText("新样例", ["只用模拟数据", "新标准"], "新方向可以吗？"));
+  await waitForUI(() => app.state().trial.candidate.rev === app.state().rev);
+  assert.deepEqual(app.state().trial.limits, ["只用模拟数据"]);
+  app.learning.judges.push(JSON.stringify({ candidateRev: app.state().trial.candidate.rev, intent: "start_full", quote: "照这版做完", changes: [], reason: "同意" }));
+  typeInto(app.$, "#reply textarea", "照这版做完");
+  await app.click("#send");
+  await flush();
+  assert.equal(app.state().trial.phase, "full");
+  assert.deepEqual(app.state().trial.confirmed.limits, ["只用模拟数据"]);
+  assert.deepEqual(app.state().trial.confirmed.checks, ["新标准"]);
+  assert.match(app.requests[2], /已确认试做限制：只用模拟数据/);
+  assert.match(app.requests[2], /已确认样例标准（第 2 版）：新标准/);
+  assert.equal((app.requests[2].match(/只用模拟数据/g) || []).length >= 1, true);
+});
+
+test("missing evidence for a confirmed standard is flagged with its number and blocks acceptance", async (t) => {
+  const app = await openTrial(t, "这版可以吗？", ["保留理由"]);
+  await app.click("#auto");
+  assert.equal(app.state().auto, false);
+  app.learning.judges.push(JSON.stringify({ candidateRev: app.state().trial.candidate.rev, intent: "start_full", quote: "照这版做完", changes: [], reason: "同意" }));
+  typeInto(app.$, "#reply textarea", "照这版做完");
+  await app.click("#send");
+  await waitForUI(() => app.state().trial?.phase === "full");
+  await app.finish(
+    "【待验收】\n结果完成\n核验 1：通过｜目标已核对\n目的：确认海报方向\n标杆：同类品牌海报\n检视：只核对目标\n局限：无",
+  );
+  await waitForUI(() => app.state().status === "需复核");
+  assert.match(app.state().audit.gaps.join(""), /要求 2|缺核验依据/);
+  assert.equal(app.requests.length, 2);
+  assert.match(app.$("#body").textContent, /核验 2 缺口/);
+  assert.match(app.$("#body").textContent, /缺核验依据/);
+  assert.equal(app.$("#accept").hidden, true);
+});
+
+test("independent review receives confirmed sample and standards; a rejected delivery still needs user acceptance", async (t) => {
+  const { click, $, state, requests, reviews, judgments, finish } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  chooseEngine($, "codex");
+  await click("#send");
+  assert.equal(requests.length, 1);
+  await finish(sampleText("样例摘要", ["保留理由"], "这版方向可以吗？"));
+  await waitForUI(() => state().trial?.candidate?.rev === state().rev);
+  await click("#auto");
+  assert.equal(state().auto, false);
+  judgments.push(JSON.stringify({ candidateRev: state().trial.candidate.rev, intent: "start_full", quote: "照这版做完", changes: [], reason: "同意" }));
+  typeInto($, "#reply textarea", "照这版做完");
+  await click("#send");
+  await waitForUI(() => state().trial?.phase === "full");
+  assert.equal(requests.length, 2);
+  judgments.push("【返工】做反了：没有按确认标准保留理由");
+  await finish("【待验收】\n结果完成\n核验 1：通过｜目标已核对\n核验 2：通过｜保留理由\n目的：确认方向\n标杆：同类海报\n检视：核对保留理由\n局限：无");
+  await waitForUI(() => state().status === "需复核");
+  assert.equal(reviews.length, 2);
+  assert.match(reviews[1].text, /已确认样例与标准/);
+  assert.match(reviews[1].text, /保留理由/);
+  assert.match(reviews[1].text, /样例摘要/);
+  assert.match(reviews[1].text, /有效要求/);
+  assert.ok(state().audit.gaps.join("").includes("做反了"));
+  assert.ok(!state().done);
+  assert.equal($("#accept").hidden, true);
+  assert.match($("#body").textContent, /做反了/);
+});
+
+test("editing or deleting a confirmed standard records change history and updates effective criteria", async (t) => {
+  const app = await openTrial(t, "这版可以吗？", ["保留理由"]);
+  await app.click("#auto");
+  app.learning.judges.push(JSON.stringify({ candidateRev: app.state().trial.candidate.rev, intent: "start_full", quote: "照这版做完", changes: [], reason: "同意" }));
+  typeInto(app.$, "#reply textarea", "照这版做完");
+  await app.click("#send");
+  await waitForUI(() => app.state().trial?.phase === "full");
+  await app.finish("【待验收】\n完成\n核验 1：通过｜目标已核对\n核验 2：通过｜保留理由\n目的：确认方向\n标杆：同类海报\n检视：核对保留理由\n局限：无");
+  await waitForUI(() => app.state().status === "待验收");
+  const input = app.$('[data-confirm-check="0"]');
+  assert.ok(input);
+  input.value = "新标准";
+  input.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+  input.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await flush();
+  assert.deepEqual(app.state().trial.confirmed.checks, ["新标准"]);
+  assert.deepEqual(app.state().trial.confirmed.history.at(-1).from, "保留理由");
+  assert.deepEqual(app.state().trial.confirmed.history.at(-1).to, "新标准");
+  await app.click('[data-del-confirm="0"]');
+  assert.deepEqual(app.state().trial.confirmed.checks, []);
+  assert.equal(app.state().trial.confirmed.history.at(-1).action, "删除标准");
+  assert.equal(app.state().trial.confirmed.history.at(-1).from, "新标准");
+});
+
+test("repeated negative feedback suggests switching, and 先试一版 starts a trial while preserving prior results", async (t) => {
+  const { click, $, state, requests, finish } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "计算报价合计");
+  assert.equal($("#startMode").value, "direct");
+  $("#auto").checked = false;
+  await click("#send");
+  const done = "【待验收】\n合计已算出\n核验 1：通过｜三行金额相加\n局限：无";
+  await finish(done);
+  typeInto($, "#reply textarea", "不对，这版不行");
+  await click("#send");
+  await finish(done);
+  typeInto($, "#reply textarea", "还是不对，重做");
+  await click("#send");
+  await flush();
+  assert.equal(requests.length, 3);
+  await finish(done);
+  await waitForUI(() => $("#switchTrialHint"));
+  assert.match($("#switchTrialHint").textContent, /先试一版/);
+  typeInto($, "#reply textarea", "先试一版");
+  await click("#send");
+  await flush();
+  assert.equal(requests.length, 4);
+  assert.match(requests[3], /本轮处于试做阶段/);
+  assert.doesNotMatch(requests[3], /合计已算出/);
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(state().trial.round, 1);
+  assert.equal(state().trial.kind, "demo");
+});
+
+test("natural 先停下 in a full task pauses without dispatching and next feedback resumes", async (t) => {
+  const { click, $, state, requests, finish } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "计算报价合计");
+  await click("#send");
+  await finish("【待验收】\n合计已算出\n核验 1：通过｜三行金额相加\n局限：无");
+  const before = requests.length;
+  typeInto($, "#reply textarea", "先停下");
+  await click("#send");
+  await flush();
+  assert.equal(requests.length, before);
+  assert.equal(state().paused, true);
+  assert.equal($("#reply textarea").value, "");
+  assert.match($("#pausedNote").textContent, /保留当前成果|不会自动回滚/);
+  typeInto($, "#reply textarea", "改成含税合计");
+  await click("#send");
+  await flush();
+  assert.equal(requests.length, before + 1);
+  assert.equal(state().paused, false);
+});
+
+async function reply03(a, text, intent, changes = [], reason = "按用户原话执行") {
+  const candidateRev = a.state().trial.candidate.rev;
+  a.learning.judges.push(JSON.stringify({ candidateRev, intent, quote: text, changes, reason }));
+  typeInto(a.$, "#reply textarea", text);
+  await a.click("#send");
+  await flush();
+}
+
+test("修复03-1 改成黑色后不能沿用白色证据验收", async t => {
+  const a = await openTrial(t, "继续吗？", ["背景用白色"]);
+  if (a.$("#auto").checked) await a.click("#auto");
+  await reply03(a, "按这版做完", "start_full");
+  await a.finish("【待验收】\n海报成品\n核验 1：通过｜已核对海报\n核验 2：通过｜已使用白色背景\n目的：演示\n标杆：同类海报\n检视：背景为白色\n局限：无");
+  await waitForUI(() => a.state().status === "待验收");
+  const field = '[data-confirm-check="0"]';
+  typeInto(a.$, field, "背景必须为黑色");
+  a.$(field).dispatchEvent(new a.window.Event("change", { bubbles: true }));
+  await flush();
+  assert.equal(a.state().trial.confirmed.checks[0], "背景必须为黑色");
+  await a.click("#accept");
+  assert.ok(!a.state().done, "旧版证据仍可以通过验收");
+  assert.doesNotMatch(a.$("#confirmedCompare")?.textContent || "", /通过｜已使用白色背景/);
+});
+
+for (const manual of [true, false]) {
+  test("修复03-2 豆包纯文字不带上个执行方的结果 manual=" + manual, async t => {
+    const a = start(t, [{ id:"work", engine:"harness", seq:0, status:"待查看",
+      title:"写一行简介", log:[], cwd:"D://example",
+      answer:"上轮独有标记ABC [资料](内部材料/下季度.txt)" }]);
+    await a.click("#entry");
+    chooseEngine(a.$, "doubao");
+    a.$("#manualDesktop").checked = manual;
+    typeInto(a.$, "#reply textarea", "先试一版");
+    await a.click("#send");
+    const packet = manual ? a.$("#desktopPacket").value : a.requests[0];
+    assert.match(packet, /写一行简介/);
+    assert.doesNotMatch(packet, /上轮独有标记ABC|内部材料/);
+  });
+}
+
+test("修复03-3 不要直接做完应先出样", async t => {
+  const a = start(t);
+  await a.click("#entry");
+  typeInto(a.$, "#task", "不要直接做完，先给我看一个小样，确认后再批量做");
+  await a.click("#send");
+  assert.equal(a.state().trial?.phase, "trial");
+  assert.match(a.requests[0], /本轮处于试做阶段/);
+});
+
+test("修复03-4 第二次判断必须收到最新澄清问题", async t => {
+  const a = await openTrial(t, "标题可用吗？");
+  await reply03(a, "可以", "clarify", [], "是否照这版做完余下20张？");
+  await reply03(a, "是", "start_full");
+  assert.match(a.learning.prompts[1], /上一问原文[^\n]*是否照这版做完余下20张/);
+});
+
+test("修复03-5 位置和内容要求应同时生效", async t => {
+  const a = await openTrial(t, "继续吗？", ["标题必须包含品牌名"]);
+  await reply03(a, "照这版做完，标题必须居中", "start_full", ["标题必须居中"]);
+  assert.deepEqual(a.state().trial.confirmed.checks, ["标题必须包含品牌名", "标题必须居中"]);
+});
+
+test("修复03-6 受阻说明不能变成可确认样例", async t => {
+  const a = start(t);
+  await a.click("#entry");
+  typeInto(a.$, "#task", "设计品牌海报");
+  await a.click("#send");
+  await a.finish("【受阻】无法读取参考资料，请补充文件。");
+  assert.equal(a.state().status, "受阻");
+  assert.ok(!a.state().trial.candidate, "首轮没有实际样例");
+});
+
+test("修复03-7 切到新执行方应带已确认的纯文字方向", async t => {
+  const a = start(t);
+  await a.click("#entry");
+  typeInto(a.$, "#task", "设计品牌海报");
+  await a.click("#send");
+  await a.finish(sampleText("靠右排列三张产品图", []));
+  changeSelect(a.$, "#engine", "codex");
+  const quote = "照这版做完";
+  a.judgments.push(JSON.stringify({ candidateRev:a.state().trial.candidate.rev,
+    intent:"start_full", quote, changes:[], reason:"按这版制作" }));
+  typeInto(a.$, "#reply textarea", quote);
+  await a.click("#send");
+  await waitForUI(() => a.requests.length === 2);
+  assert.match(a.requests[1].text, /靠右排列三张产品图/);
+  assert.doesNotMatch(a.requests[1].text, /两行模拟样例/);
+});
+
+test("修复03-8 超长手动判读包保留回执或允许编辑重试", async t => {
+  const a = await openTrial(t);
+  chooseEngine(a.$, "doubao");
+  a.$("#manualDesktop").checked = true;
+  const text = "照这版做完" + "内容".repeat(3100) + "末尾要求不排序";
+  typeInto(a.$, "#reply textarea", text);
+  await a.click("#send");
+  const r = a.state().trial.judgeRelay;
+  if (r) {
+    assert.ok(r.packet.includes(r.receipt), "判读包缺少回执");
+    assert.ok(r.packet.includes(text), "用户原话被截断");
+  } else {
+    assert.equal(a.$("#reply textarea").value, text);
+    assert.match(a.$("#err").textContent, /过长|超长|精简|缩短/);
+  }
+});
+
+test("start intent parses negation and order clauses", async (t) => {
+  for (const [text, expect] of [
+    ["不要直接做完，先给我看一个小样，确认后再批量做", "demo"],
+    ["先确认退款口径，再出整份报表", "brief"],
+    ["不用先给我看，直接做完", "direct"],
+    ["先给我看说明，确认后直接做完", "brief"],
+    ["只做一个 Demo，不继续开发", "direct"],
+  ]) {
+    const a = start(t);
+    await a.click("#entry");
+    typeInto(a.$, "#task", text);
+    assert.equal(a.$("#startMode").value, expect, text);
+  }
+});
+
+test("normal changes during revise become next-draft standards, not hard limits", async (t) => {
+  const a = await openTrial(t, "继续吗？", ["旧标准"]);
+  await reply03(a, "再换个例子，标题改短", "revise_trial", ["标题改短"]);
+  assert.deepEqual(a.state().trial.limits, []);
+  assert.equal(a.state().trial.candidate, null);
+  assert.match(a.requests[1], /本轮对拟沿用标准的修改/);
+  assert.match(a.requests[1], /新增：标题改短/);
+  await a.finish(sampleText("新样例", [], "新方向可以吗？"));
+  await waitForUI(() => a.state().trial.candidate?.rev === a.state().rev);
+  assert.deepEqual(a.state().trial.candidate.checks, ["旧标准", "标题改短"]);
+  assert.deepEqual(a.state().trial.limits, []);
+  await reply03(a, "照这版做完", "start_full");
+  await flush();
+  assert.equal(a.state().trial.phase, "full");
+  assert.deepEqual(a.state().trial.confirmed.checks, ["旧标准", "标题改短"]);
+  assert.deepEqual(a.state().trial.confirmed.limits, []);
+});
+
+test("explicit replace uses a stable target id and quote while default changes append", async (t) => {
+  const a = await openTrial(t, "继续吗？", ["标题必须包含品牌名", "背景用白色"]);
+  const ids = a.state().trial.candidate.checkIds;
+  assert.equal(ids.length, 2);
+  await reply03(a, "照这版做完，把背景用白色改成黑色", "start_full", [
+    { op: "replace", targetId: ids[1], text: "背景必须为黑色", quote: "把背景用白色改成黑色" },
+  ]);
+  await waitForUI(() => a.state().trial.phase === "full");
+  assert.deepEqual(a.state().trial.confirmed.checks, ["标题必须包含品牌名", "背景必须为黑色"]);
+  assert.equal(a.state().trial.confirmed.history.at(-1).action, "替换标准");
+  assert.equal(a.state().trial.confirmed.history.at(-1).from, "背景用白色");
+  assert.equal(a.state().trial.confirmed.history.at(-1).to, "背景必须为黑色");
+
+  const b = await openTrial(t, "继续吗？", ["标题必须包含品牌名"]);
+  await reply03(b, "把标题改成居中", "start_full", [
+    { op: "replace", targetId: "missing-id", text: "标题居中", quote: "把标题改成居中" },
+  ]);
+  await flush();
+  assert.equal(b.requests.length, 1);
+  assert.equal(b.state().trial.phase, "trial");
+  assert.equal(b.state().trial.confirmed, null);
+  assert.deepEqual(b.state().trial.candidate.checks, ["标题必须包含品牌名"]);
+  assert.match(b.$("#trialReply").textContent, /替换哪一条|保留原标准/);
+
+  const c = await openTrial(t, "继续吗？", ["标题必须包含品牌名"]);
+  const id = c.state().trial.candidate.checkIds[0];
+  await reply03(c, "标题改成居中，再改成右对齐", "start_full", [
+    { op: "replace", targetId: id, text: "标题居中", quote: "标题改成居中" },
+    { op: "replace", targetId: id, text: "标题右对齐", quote: "再改成右对齐" },
+  ]);
+  await flush();
+  assert.equal(c.requests.length, 1);
+  assert.equal(c.state().trial.confirmed, null);
+  assert.deepEqual(c.state().trial.candidate.checks, ["标题必须包含品牌名"]);
+  assert.match(c.$("#trialReply").textContent, /互相矛盾|矛盾/);
+});
+
+test("editing standards while a judgment is pending discards the stale judgment", async (t) => {
+  const a = await openTrial(t, "继续吗？", ["旧标准"]);
+  a.learning.judges.push(JSON.stringify({ candidateRev: a.state().trial.candidate.rev, intent: "start_full", quote: "照这版做完", changes: [], limits: [], reason: "同意" }));
+  a.learning.hold = true;
+  typeInto(a.$, "#reply textarea", "照这版做完");
+  await a.click("#send");
+  await waitForUI(() => typeof a.learning.release === "function");
+  const field = a.$('[data-check="0"]');
+  field.value = "判读中改的新标准";
+  field.dispatchEvent(new a.window.Event("input", { bubbles: true }));
+  a.learning.release();
+  await flush();
+  await flush();
+  assert.equal(a.requests.length, 1);
+  assert.equal(a.state().trial.phase, "trial");
+  assert.equal(a.state().trial.confirmed, null);
+  assert.match(a.state().trial.judgeError, /编辑|丢弃/);
+  assert.deepEqual(a.state().trial.candidate.checks, ["判读中改的新标准"]);
+  assert.equal(a.$("#reply textarea").value, "照这版做完");
+});
+
+test("reverting a draft never bumps requirements; failed save keeps the draft and blocks acceptance", async (t) => {
+  const a = await openTrial(t, "继续吗？", ["背景用白色"]);
+  if (a.$("#auto").checked) await a.click("#auto");
+  await reply03(a, "照这版做完", "start_full");
+  await a.finish("【待验收】\n成品\n核验 1：通过｜目标\n核验 2：通过｜白色背景\n目的：演示\n标杆：同类\n检视：白色背景\n局限：无");
+  await waitForUI(() => a.state().status === "待验收");
+  const rev = a.state().requirementsRev;
+  const field = () => a.$('[data-confirm-check="0"]');
+  typeInto(a.$, '[data-confirm-check="0"]', "背景用黑色");
+  assert.equal(a.$("#accept").disabled, true);
+  typeInto(a.$, '[data-confirm-check="0"]', "背景用白色");
+  field().dispatchEvent(new a.window.Event("change", { bubbles: true }));
+  await flush();
+  assert.equal(a.state().requirementsRev, rev);
+  assert.equal(a.state().trial.confirmed.checks[0], "背景用白色");
+  assert.equal(a.state().stale || false, false);
+  assert.equal(a.state().status, "待验收");
+
+  const original = a.window.Storage.prototype.setItem;
+  Object.defineProperty(a.window.Storage.prototype, "setItem", {
+    configurable: true,
+    value() { throw new Error("quota"); },
+  });
+  typeInto(a.$, '[data-confirm-check="0"]', "背景用黑色");
+  field().dispatchEvent(new a.window.Event("change", { bubbles: true }));
+  await flush();
+  assert.equal(a.state().trial.confirmed.checks[0], "背景用白色");
+  assert.equal(a.state().requirementsRev, rev);
+  assert.equal(a.state().stale || false, false);
+  assert.equal(a.state().status, "待验收");
+  assert.equal(field().value, "背景用黑色");
+  assert.equal(a.$("#accept").disabled, true);
+  assert.match(a.$("#err").textContent, /无法保存|保留/);
+  Object.defineProperty(a.window.Storage.prototype, "setItem", {
+    configurable: true,
+    value: original,
+  });
+});
+
+test("changing a confirmed standard invalidates old evidence and 按新标准复核 gets fresh itemized proof before acceptance", async (t) => {
+  const a = await openTrial(t, "继续吗？", ["背景用白色"]);
+  if (a.$("#auto").checked) await a.click("#auto");
+  await reply03(a, "照这版做完", "start_full");
+  await a.finish("【待验收】\n海报成品\n核验 1：通过｜已核对海报\n核验 2：通过｜已使用白色背景\n目的：演示\n标杆：同类海报\n检视：背景为白色\n局限：无");
+  await waitForUI(() => a.state().status === "待验收");
+  const beforeRev = a.state().requirementsRev;
+  typeInto(a.$, '[data-confirm-check="0"]', "背景必须为黑色");
+  a.$('[data-confirm-check="0"]').dispatchEvent(new a.window.Event("change", { bubbles: true }));
+  await flush();
+  assert.equal(a.state().requirementsRev, beforeRev + 1);
+  assert.equal(a.state().status, "需复核");
+  assert.equal(a.state().stale, true);
+  assert.equal(a.state().audit, null);
+  assert.equal(a.state().delivery, null);
+  assert.equal(a.requests.length, 2);
+  assert.ok(a.$("#previousRecord").textContent.includes("旧自检通过"));
+  assert.ok(a.$("#staleRequirements").textContent.includes("标准已更新"));
+  await a.click("#reaudit");
+  await waitForUI(() => a.requests.length === 3);
+  const prompt = a.requests[2];
+  assert.match(prompt, /评分|复核已有成果/);
+  assert.match(prompt, /已确认样例标准（第 1 版）：背景必须为黑色/);
+  await a.finish("【待验收】\n复核完成\n核验 1：通过｜目标仍一致\n核验 2：通过｜背景为黑色\n目的：演示\n标杆：同类海报\n检视：已核对背景为黑色\n局限：无");
+  await waitForUI(() => a.state().audit?.requirementsRev === a.state().requirementsRev && a.state().status === "待验收");
+  assert.match(a.$("#confirmedCompare").textContent, /通过｜背景为黑色/);
+  assert.doesNotMatch(a.$("#confirmedCompare").textContent, /已使用白色背景/);
+  await a.click("#accept");
+  await waitForUI(() => a.state().done === true);
+});
+
+test("deleting the first confirmed standard cannot reuse its old number evidence", async (t) => {
+  const a = await openTrial(t, "继续吗？", ["第一条", "第二条"]);
+  if (a.$("#auto").checked) await a.click("#auto");
+  await reply03(a, "照这版做完", "start_full");
+  await a.finish("【待验收】\n成品\n核验 1：通过｜目标\n核验 2：通过｜第一条证据\n核验 3：通过｜第二条证据\n目的：演示\n标杆：同类\n检视：两条\n局限：无");
+  await waitForUI(() => a.state().status === "待验收");
+  await a.click('[data-del-confirm="0"]');
+  assert.deepEqual(a.state().trial.confirmed.checks, ["第二条"]);
+  assert.equal(a.state().status, "需复核");
+  assert.doesNotMatch(a.$("#confirmedCompare").textContent, /第一条证据|第二条证据/);
+  assert.equal(a.requests.length, 2);
+  await a.click("#reaudit");
+  await waitForUI(() => a.requests.length === 3);
+  assert.match(a.requests[2], /已确认样例标准（第 1 版）：第二条/);
+  assert.doesNotMatch(a.requests[2], /第一条/);
+  await a.finish("【待验收】\n复核\n核验 1：通过｜目标\n核验 2：通过｜第二条新证据\n目的：演示\n标杆：同类\n检视：一条\n局限：无");
+  await waitForUI(() => a.state().audit?.requirementsRev === a.state().requirementsRev && a.state().status === "待验收");
+  assert.match(a.$("#confirmedCompare").textContent, /第二条新证据/);
+  await a.click("#accept");
+  await waitForUI(() => a.state().done === true);
+});
+
+test("legacy confirmed task without delivery snapshot is unbound and requires re-check", async (t) => {
+  const legacy = {
+    id: "work", engine: "harness", seq: 5, title: "旧任务", status: "待验收", log: [],
+    answer: "【待验收】\n旧交付\n核验 1：通过｜旧证据一\n核验 2：通过｜旧证据二\n局限：无",
+    trial: {
+      kind: "demo", phase: "full", round: 1,
+      candidate: { rev: 1, summary: "旧方向", checks: ["背景用白色"], checkIds: ["chk-old"], question: "", notDone: "", files: [], gaps: [] },
+      feedback: [], confirmed: {
+        round: 1, rev: 1, kind: "demo", summary: "旧方向", checks: ["背景用白色"], checkIds: ["chk-old"], limits: [],
+        body: "旧样例", quote: "照这版", changes: [], reason: "", directions: [], input: "照这版", at: 1, engine: "harness", history: [],
+      },
+    },
+  };
+  const { click, $, state, requests } = start(t, [legacy]);
+  await click("#entry");
+  await flush();
+  assert.equal(state().status, "需复核");
+  assert.equal(state().legacyUnbound, true);
+  assert.equal(requests.length, 0);
+  assert.match($("#confirmedCompare").textContent, /旧版证据未绑定，请按当前标准复核/);
+  assert.equal($('[data-confirm-check="0"]').value, "背景用白色");
+  assert.doesNotMatch($("#confirmedCompare").textContent, /旧证据一|旧证据二/);
+  assert.ok($("#reaudit"));
+  assert.equal($("#accept").hidden, true);
+});
+
+test("late independent review result is discarded after requirement edit", async (t) => {
+  const app = start(t);
+  const { click, $, state, requests, reviews, judgments, finish } = app;
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  chooseEngine($, "codex");
+  await click("#send");
+  assert.equal(requests.length, 1);
+  await finish(sampleText("样例摘要", ["保留理由"], "这版可以吗？"));
+  await waitForUI(() => state().trial?.candidate?.rev === state().rev);
+  if ($("#auto").checked) await click("#auto");
+  judgments.push(JSON.stringify({ candidateRev: state().trial.candidate.rev, intent: "start_full", quote: "照这版做完", changes: [], limits: [], reason: "同意" }));
+  typeInto($, "#reply textarea", "照这版做完");
+  await click("#send");
+  await waitForUI(() => state().trial?.phase === "full");
+  assert.equal(requests.length, 2);
+  assert.equal(reviews.length, 1);
+  const release = app.holdReview();
+  judgments.push("【通过】已查看，符合要求");
+  await finish("【待验收】\n成品\n核验 1：通过｜目标\n核验 2：通过｜保留理由\n目的：演示\n标杆：同类\n检视：保留理由\n局限：无");
+  await waitForUI(() => reviews.length === 2);
+  const beforeRev = state().requirementsRev;
+  typeInto($, '[data-confirm-check="0"]', "背景必须为黑色");
+  app.$('[data-confirm-check="0"]').dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await flush();
+  assert.equal(state().requirementsRev, beforeRev + 1);
+  release();
+  await flush();
+  await flush();
+  assert.equal(state().status, "需复核");
+  assert.ok(!state().verdict);
+  assert.ok(!state().audit);
+  assert.ok(!state().done);
+  assert.deepEqual(state().trial.confirmed.checks, ["背景必须为黑色"]);
+});
+
+test("first Codex trial error then 重试 continues trial without intent judgment", async (t) => {
+  const { click, $, state, requests, finish } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  chooseEngine($, "codex");
+  await click("#send");
+  assert.equal(requests.length, 1);
+  await finish("boom", "error");
+  assert.equal(state().status, "受阻");
+  assert.ok(!state().trial.candidate);
+  typeInto($, "#reply textarea", "重试");
+  await click("#send");
+  await flush();
+  assert.equal(requests.length, 2);
+  assert.match(requests[1].text, /本轮处于试做阶段/);
+  assert.doesNotMatch(requests[1].text, /试做反馈判读员/);
+  assert.equal(state().trial.round, 1);
+  await finish(sampleText("重试样例", ["重试后标准"], "可以吗？"));
+  await waitForUI(() => state().trial.candidate?.rev === state().rev);
+  assert.deepEqual(state().trial.candidate.checks, ["重试后标准"]);
+  assert.equal(state().trial.round, 1);
+});
+
+test("old good sample is history only after a failed revision; retry continues the same round", async (t) => {
+  const a = await openTrial(t, "继续吗？", ["旧好标准"]);
+  await reply03(a, "换个例子", "revise_trial");
+  assert.equal(a.state().trial.candidate, null);
+  assert.equal(a.state().trial.round, 2);
+  assert.deepEqual(a.state().trial.history.at(-1).checks, ["旧好标准"]);
+  await a.finish("【受阻】暂时无法读取资料");
+  await flush();
+  assert.equal(a.state().status, "受阻");
+  assert.equal(a.state().trial.candidate, null);
+  assert.equal(a.state().trial.round, 2);
+  assert.ok(!a.state().trial.syncedRev || a.state().trial.syncedRev !== a.state().rev);
+  typeInto(a.$, "#reply textarea", "重试");
+  await a.click("#send");
+  await flush();
+  assert.equal(a.requests.length, 3);
+  assert.match(a.requests[2], /本轮处于试做阶段/);
+  assert.doesNotMatch(a.requests[2], /试做反馈判读员/);
+  assert.equal(a.state().trial.round, 2);
+  await a.finish(sampleText("新好样例", ["新标准"], "新方向可以吗？"));
+  await waitForUI(() => a.state().trial.candidate?.rev === a.state().rev);
+  assert.deepEqual(a.state().trial.candidate.checks, ["新标准"]);
+  const c = a.state().trial.candidate;
+  a.learning.judges.push(JSON.stringify({ candidateRev: c.rev, intent: "start_full", quote: "照这版做完", changes: [], limits: [], reason: "同意" }));
+  typeInto(a.$, "#reply textarea", "照这版做完");
+  await a.click("#send");
+  await waitForUI(() => a.state().trial.phase === "full");
+  assert.deepEqual(a.state().trial.confirmed.checks, ["新标准"]);
+});
+
+test("blocked trial restarts without auto-sync and can retry once", async (t) => {
+  const task = {
+    id: "work", engine: "harness", seq: -1, title: "设计品牌海报", status: "受阻",
+    error: "boom", answer: "【受阻】暂时失败", log: [],
+    trial: { kind: "demo", phase: "trial", round: 1, candidate: null, feedback: [], confirmed: null, limits: [], syncedRev: undefined },
+  };
+  const { click, $, state, requests, finish } = start(t, [task]);
+  await click("#entry");
+  await flush();
+  assert.equal(requests.length, 0);
+  assert.ok(!state().trial.candidate);
+  assert.equal(state().status, "受阻");
+  typeInto($, "#reply textarea", "重试");
+  await click("#send");
+  await flush();
+  assert.equal(requests.length, 1);
+  assert.doesNotMatch(requests[0], /试做反馈判读员/);
+  await finish(sampleText("恢复样例", ["恢复标准"], "可以吗？"));
+  await waitForUI(() => state().trial.candidate?.rev === state().rev);
+  assert.deepEqual(state().trial.candidate.checks, ["恢复标准"]);
+});
+
+test("manual WorkBuddy import of a blocked reply creates no candidate and retry opens a new packet", async (t) => {
+  const { click, $, state, requests } = start(t);
+  await click("#entry");
+  $("#task").value = "设计品牌海报";
+  $("#cwd").value = "D:/work";
+  changeSelect($, "#startMode", "demo");
+  chooseEngine($, "workbuddy");
+  await click("#manualDesktop");
+  await click("#send");
+  assert.equal(requests.length, 0);
+  const first = state().desktopRuns.workbuddy;
+  assert.equal(state().status, "待转交");
+  $("#desktopReply").value = "【受阻】缺少资料\n" + first.receipt;
+  await click("#importDesktop");
+  await flush();
+  assert.equal(state().status, "受阻");
+  assert.ok(!state().trial.candidate);
+  assert.equal(requests.length, 0);
+  typeInto($, "#reply textarea", "资料在项目里，重试");
+  await click("#send");
+  await flush();
+  assert.equal(requests.length, 0);
+  assert.equal(state().status, "待转交");
+  assert.notEqual(state().desktopRuns.workbuddy.receipt, first.receipt);
+  assert.equal(state().trial.round, 1);
+  assert.ok(!state().trial.candidate);
+  assert.match($("#desktopPacket").value, /本轮处于试做阶段/);
+});
+
+test("desktop read-only retrieval recovers a trial sample without resending and syncs it once", async (t) => {
+  const { click, $, state, requests, finish } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  chooseEngine($, "doubao");
+  await click("#send");
+  assert.equal(requests.length, 1);
+  const receipt = state().desktopRuns.doubao.receipt;
+  await finish("样例正文但缺少回执", "success", "cua_run_code");
+  await flush();
+  assert.equal(state().status, "受阻");
+  assert.ok(!state().trial.candidate);
+  assert.ok($("#readDesktop"));
+  await click("#readDesktop");
+  await flush();
+  assert.equal(requests.length, 2);
+  assert.match(requests[1], /只读取上次结果|绝对禁止输入/);
+  await finish(sampleText("取回样例", ["取回标准"], "可以吗？") + "\n" + receipt, "success", "cua_run_code");
+  await waitForUI(() => state().trial.candidate?.rev === state().rev);
+  assert.deepEqual(state().trial.candidate.checks, ["取回标准"]);
+  assert.equal(requests.length, 2);
+});
+
+test("auto desktop judge rejection keeps candidate and input; only read-back can recover and dispatch once", async (t) => {
+  const { click, $, state, requests, reviews, finish, emit } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  chooseEngine($, "doubao");
+  await click("#send");
+  const receipt = state().desktopRuns.doubao.receipt;
+  await finish(sampleText("自动样例", ["自动保留理由"], "这版可以吗？") + "\n" + receipt, "success", "cua_run_code");
+  await waitForUI(() => state().trial?.candidate);
+  typeInto($, "#reply textarea", "照这版做完");
+  await click("#send");
+  await waitForUI(() => state().trial?.autoJudge);
+  assert.equal(requests.length, 2);
+  const aj = state().trial.autoJudge;
+  const c = state().trial.candidate;
+  const decision = JSON.stringify({ candidateRev: c.rev, intent: "start_full", quote: "照这版做完", changes: [], limits: [], reason: "同意" });
+  await emit({ type: "turn/start" });
+  await emit({ type: "tool/call", data: { name: "cua_run_code" } });
+  await emit({ type: "tool/result", data: {} });
+  await emit({ type: "assistant/message", data: { message: { content: [{ type: "text", text: decision + "\nOD-JR-wrong" }] } } });
+  await emit({ type: "turn/end", data: { reason: "stop" } });
+  await waitForUI(() => state().trial?.autoJudgeFailure);
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(state().trial.confirmed, null);
+  assert.deepEqual(state().trial.candidate.checks, ["自动保留理由"]);
+  assert.equal($("#reply textarea").value, "照这版做完");
+  assert.equal(state().running, false);
+  assert.match($("#autoJudgeFailure").textContent, /回执不符|自动判读未完成/);
+  assert.ok($("#readAutoJudge") && $("#switchManualJudge"));
+  assert.equal(requests.length, 2);
+  assert.equal(reviews.length, 0);
+  await click("#readAutoJudge");
+  await waitForUI(() => state().trial?.autoJudge?.recovering);
+  assert.equal(requests.length, 3);
+  assert.match(requests[2], /只读取上次判读结果|绝对禁止再次输入/);
+  await emit({ type: "turn/start" });
+  await emit({ type: "tool/call", data: { name: "cua_run_code" } });
+  await emit({ type: "tool/result", data: {} });
+  await emit({ type: "assistant/message", data: { message: { content: [{ type: "text", text: decision + "\n" + aj.receipt }] } } });
+  await emit({ type: "turn/end", data: { reason: "stop" } });
+  await waitForUI(() => state().trial?.phase === "full");
+  assert.deepEqual(state().trial.confirmed.checks, ["自动保留理由"]);
+  assert.equal(requests.length, 4);
+  assert.equal(state().trial.autoJudge, undefined);
+  assert.equal(state().trial.autoJudgeFailure, undefined);
+  await finish("【待验收】占位");
+});
+
+test("auto desktop judge missing tool record can switch to manual relay, cancel and reject old receipts", async (t) => {
+  const { click, $, state, requests, reviews, finish, emit } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  chooseEngine($, "doubao");
+  await click("#send");
+  const receipt = state().desktopRuns.doubao.receipt;
+  await finish(sampleText("自动样例", ["自动保留理由"], "这版可以吗？") + "\n" + receipt, "success", "cua_run_code");
+  await waitForUI(() => state().trial?.candidate);
+  typeInto($, "#reply textarea", "照这版做完");
+  await click("#send");
+  await waitForUI(() => state().trial?.autoJudge);
+  const aj = state().trial.autoJudge;
+  const c = state().trial.candidate;
+  const decision = JSON.stringify({ candidateRev: c.rev, intent: "start_full", quote: "照这版做完", changes: [], limits: [], reason: "同意" });
+  await emit({ type: "turn/start" });
+  await emit({ type: "assistant/message", data: { message: { content: [{ type: "text", text: decision + "\n" + aj.receipt }] } } });
+  await emit({ type: "turn/end", data: { reason: "stop" } });
+  await waitForUI(() => state().trial?.autoJudgeFailure);
+  assert.match(state().trial.autoJudgeFailure.reason, /缺少桌面工具记录/);
+  assert.equal(requests.length, 2);
+  await click("#switchManualJudge");
+  await waitForUI(() => state().trial?.judgeRelay);
+  assert.equal(state().status, "待转交");
+  assert.equal(requests.length, 2);
+  assert.equal(reviews.length, 0);
+  const relay1 = state().trial.judgeRelay;
+  assert.notEqual(relay1.receipt, aj.receipt);
+  assert.match($("#trialJudgePacket").value, /照这版做完/);
+  await click("#cancelTrialJudge");
+  assert.equal(state().trial.judgeRelay, undefined);
+  assert.equal(state().status, "待决策");
+  assert.equal($("#reply textarea").value, "照这版做完");
+  assert.deepEqual(state().trial.candidate.checks, ["自动保留理由"]);
+  await finish("【待验收】占位");
+});
+
+test("manual relay cancel, wrong receipt and duplicate import never switch phase or dispatch", async (t) => {
+  const a = await openTrial(t, "继续吗？", ["保留理由"]);
+  chooseEngine(a.$, "doubao");
+  a.$("#manualDesktop").checked = true;
+  typeInto(a.$, "#reply textarea", "照这版做完");
+  await a.click("#send");
+  await waitForUI(() => a.state().trial?.judgeRelay);
+  assert.equal(a.requests.length, 1);
+  const relay1 = a.state().trial.judgeRelay;
+  const c = a.state().trial.candidate;
+  const decision = JSON.stringify({ candidateRev: c.rev, intent: "start_full", quote: "照这版做完", changes: [], limits: [], reason: "同意" });
+  a.$("#trialJudgeReply").value = decision + "\nOD-JR-wrong";
+  await a.click("#importTrialJudge");
+  await flush();
+  assert.match(a.$("#err").textContent, /末行|完整判读回复/);
+  assert.equal(a.state().status, "待转交");
+  assert.equal(a.state().trial.judgeRelay.receipt, relay1.receipt);
+  assert.equal(a.state().trial.phase, "trial");
+  a.$("#trialJudgeReply").value = decision + "\n" + relay1.receipt;
+  await a.click("#importTrialJudge");
+  await waitForUI(() => a.state().trial?.phase === "full");
+  assert.equal(a.state().trial.confirmed.checks[0], "保留理由");
+  assert.equal(a.requests.length, 1);
+  assert.equal(a.state().status, "待转交");
+  assert.ok(a.state().desktopRuns.doubao?.receipt);
+  assert.equal(a.state().trial.judgeRelay, undefined);
+});
+
+test("cross-engine judge and execution packets keep confirmed direction and current words but drop old reply, body, history and paths", async (t) => {
+  const pre = {
+    id: "work", engine: "harness", seq: -1, status: "待查看", title: "写一行简介", cwd: "D:/example",
+    log: [], feedback: ["历史反馈HIST"], answer: "旧回复OLD [资料](内部材料/下季度.txt)",
+  };
+  const { click, $, state, requests, finish, emit, window: w } = start(t, [pre]);
+  await click("#entry");
+  typeInto($, "#reply textarea", "先试一版");
+  await click("#send");
+  assert.equal(requests.length, 1);
+  await finish(sampleText("合法方向SUM", ["合法标准KEEP"], "这版可以吗？", "完整系列", "临时正文BODY\n补充行"));
+  await waitForUI(() => state().trial?.candidate);
+  changeSelect($, "#engine", "doubao");
+  assert.equal($("#manualDesktop").checked, false);
+  typeInto($, "#reply textarea", "照这版做完");
+  await click("#send");
+  await waitForUI(() => state().trial?.autoJudge);
+  const judgeOuter = requests[1];
+  assert.match(judgeOuter, /写一行简介/);
+  assert.match(judgeOuter, /照这版做完/);
+  for (const bad of ["合法方向SUM", "合法标准KEEP", "历史反馈HIST", "临时正文BODY", "内部材料", "下季度", "D:/example", "旧回复OLD"])
+    assert.equal(judgeOuter.includes(bad), false, "judge leaked " + bad);
+  const aj = state().trial.autoJudge;
+  const c = state().trial.candidate;
+  const decision = JSON.stringify({ candidateRev: c.rev, intent: "start_full", quote: "照这版做完", changes: [], limits: [], reason: "同意" });
+  await emit({ type: "turn/start" });
+  await emit({ type: "tool/call", data: { name: "cua_run_code" } });
+  await emit({ type: "tool/result", data: {} });
+  await emit({ type: "assistant/message", data: { message: { content: [{ type: "text", text: decision + "\n" + aj.receipt }] } } });
+  await emit({ type: "turn/end", data: { reason: "stop" } });
+  await waitForUI(() => state().trial?.phase === "full");
+  assert.equal(requests.length, 3);
+  const exec = requests[2];
+  assert.match(exec, /合法方向SUM/);
+  assert.match(exec, /合法标准KEEP/);
+  assert.match(exec, /照这版做完/);
+  for (const bad of ["临时正文BODY", "历史反馈HIST", "内部材料", "下季度", "D:/example", "旧回复OLD"])
+    assert.equal(exec.includes(bad), false, "execution leaked " + bad);
+});
+
+test("manual relay save failure does not wait; persisted relay restores waiting with zero calls and can be cancelled", async (t) => {
+  const a = await openTrial(t, "继续吗？", ["保留理由"]);
+  chooseEngine(a.$, "doubao");
+  a.$("#manualDesktop").checked = true;
+  typeInto(a.$, "#reply textarea", "照这版做完");
+  const original = a.window.Storage.prototype.setItem;
+  Object.defineProperty(a.window.Storage.prototype, "setItem", {
+    configurable: true,
+    value() { throw new Error("quota"); },
+  });
+  await a.click("#send");
+  await flush();
+  assert.equal(a.state().trial.judgeRelay, undefined);
+  assert.equal(a.$("#reply textarea").value, "照这版做完");
+  assert.match(a.$("#trialJudgeError").textContent, /保存失败|手动判读等待/);
+  Object.defineProperty(a.window.Storage.prototype, "setItem", {
+    configurable: true,
+    value: original,
+  });
+  await a.click("#send");
+  await waitForUI(() => a.state().trial?.judgeRelay);
+  const saved = JSON.parse(JSON.stringify(a.state()));
+  const receipt = saved.trial.judgeRelay.receipt;
+
+  const b = start(t, [saved]);
+  await b.click("#entry");
+  await flush();
+  assert.equal(b.requests.length, 0);
+  assert.equal(b.state().status, "待转交");
+  assert.equal(b.state().trial.judgeRelay.receipt, receipt);
+  assert.match(b.$("#trialJudgePacket").value, /照这版做完/);
+  assert.ok(b.$("#trialJudgePacket").value.includes(receipt));
+  await b.click("#cancelTrialJudge");
+  assert.equal(b.state().trial.judgeRelay, undefined);
+  assert.equal(b.$("#reply textarea").value, "照这版做完");
+  assert.equal(b.requests.length, 0);
+  assert.equal(b.state().trial.phase, "trial");
+});
+
+test("stopping an auto judge keeps candidate and input and ignores the trailing abort event", async (t) => {
+  const { click, $, state, requests, finish, emit } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  chooseEngine($, "doubao");
+  await click("#send");
+  const receipt = state().desktopRuns.doubao.receipt;
+  await finish(sampleText("自动样例", ["自动保留理由"], "这版可以吗？") + "\n" + receipt, "success", "cua_run_code");
+  await waitForUI(() => state().trial?.candidate);
+  typeInto($, "#reply textarea", "照这版做完");
+  await click("#send");
+  await waitForUI(() => state().trial?.autoJudge);
+  assert.equal(requests.length, 2);
+  assert.equal($("#stop").hidden, false);
+  await click("#stop");
+  await waitForUI(() => state().trial?.autoJudgeFailure);
+  assert.match(state().trial.autoJudgeFailure.reason, /已停止/);
+  assert.deepEqual(state().trial.candidate.checks, ["自动保留理由"]);
+  assert.equal($("#reply textarea").value, "照这版做完");
+  assert.equal(requests.length, 2);
+  assert.equal(state().trial.phase, "trial");
+  await emit({ type: "turn/end", data: { reason: "abort" } });
+  await flush();
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(state().trial.confirmed, null);
+  assert.equal(requests.length, 2);
+});
+
+test("auto judge discuss only updates the interface and keeps the sample", async (t) => {
+  const { click, $, state, requests, finish, emit } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  chooseEngine($, "doubao");
+  await click("#send");
+  const receipt = state().desktopRuns.doubao.receipt;
+  await finish(sampleText("自动样例", ["自动保留理由"], "这版可以吗？") + "\n" + receipt, "success", "cua_run_code");
+  await waitForUI(() => state().trial?.candidate);
+  typeInto($, "#reply textarea", "为什么这样排？");
+  await click("#send");
+  await waitForUI(() => state().trial?.autoJudge);
+  assert.equal(requests.length, 2);
+  const aj = state().trial.autoJudge;
+  const c = state().trial.candidate;
+  const decision = JSON.stringify({ candidateRev: c.rev, intent: "discuss", quote: "为什么这样排？", changes: [], limits: [], reason: "先说明排序依据。" });
+  await emit({ type: "turn/start" });
+  await emit({ type: "tool/call", data: { name: "cua_run_code" } });
+  await emit({ type: "tool/result", data: {} });
+  await emit({ type: "assistant/message", data: { message: { content: [{ type: "text", text: decision + "\n" + aj.receipt }] } } });
+  await emit({ type: "turn/end", data: { reason: "stop" } });
+  await waitForUI(() => state().trial?.reply?.intent === "discuss");
+  assert.equal(requests.length, 2);
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(state().trial.round, 1);
+  assert.deepEqual(state().trial.candidate.checks, ["自动保留理由"]);
+  assert.equal(state().status, "待决策");
+  assert.equal(state().desktopRuns.doubao.receipt, receipt);
+  assert.equal(state().trial.autoJudge, undefined);
+  assert.match($("#trialReply").textContent, /先说明排序依据/);
+});
+
+test("auto judge revise dispatches a new trial execution round once with a new desktop receipt", async (t) => {
+  const { click, $, state, requests, finish, emit } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  chooseEngine($, "doubao");
+  await click("#send");
+  const receipt = state().desktopRuns.doubao.receipt;
+  await finish(sampleText("自动样例", ["自动保留理由"], "这版可以吗？") + "\n" + receipt, "success", "cua_run_code");
+  await waitForUI(() => state().trial?.candidate);
+  typeInto($, "#reply textarea", "换个例子");
+  await click("#send");
+  await waitForUI(() => state().trial?.autoJudge);
+  const aj = state().trial.autoJudge;
+  const c = state().trial.candidate;
+  const decision = JSON.stringify({ candidateRev: c.rev, intent: "revise_trial", quote: "换个例子", changes: [], limits: [], reason: "继续试做" });
+  await emit({ type: "turn/start" });
+  await emit({ type: "tool/call", data: { name: "cua_run_code" } });
+  await emit({ type: "tool/result", data: {} });
+  await emit({ type: "assistant/message", data: { message: { content: [{ type: "text", text: decision + "\n" + aj.receipt }] } } });
+  await emit({ type: "turn/end", data: { reason: "stop" } });
+  await waitForUI(() => state().trial?.round === 2 && requests.length === 3);
+  assert.equal(state().trial.candidate, null);
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(state().trial.confirmed, null);
+  const next = state().desktopRuns.doubao;
+  assert.notEqual(next.receipt, receipt);
+  await finish(sampleText("第二版自动样例", ["新自动标准"], "新方向可以吗？") + "\n" + next.receipt, "success", "cua_run_code");
+  await waitForUI(() => state().trial.candidate?.rev === state().rev);
+  assert.deepEqual(state().trial.candidate.checks, ["新自动标准"]);
+});
+
+test("question-only trial sample continues producing a new sample without calling intent judgment or starting full", async (t) => {
+  const learning = { seq: 0, judges: [], prompts: [] };
+  const { click, $, state, requests, finish } = start(t, [], learning);
+  await click("#entry");
+  typeInto($, "#task", "设计品牌海报");
+  await click("#send");
+  await finish("【待决策】\n请判断：标题可以吗？\n未做：完整列表");
+  await waitForUI(() => state().trial?.candidate);
+  assert.ok(state().trial.candidate.gaps.length > 0);
+  typeInto($, "#reply textarea", "可以");
+  await click("#send");
+  await flush();
+  assert.equal(learning.prompts.length, 0);
+  assert.equal(requests.length, 2);
+  assert.match(requests[1], /本轮处于试做阶段/);
+  assert.equal(state().trial.round, 2);
+  assert.equal(state().trial.phase, "trial");
+  assert.equal(state().trial.confirmed, null);
+  assert.equal(state().trial.candidate, null);
+});
+
+test("reloading after a standard edit keeps evidence stale and makes no automatic call", async (t) => {
+  const a = await openTrial(t, "继续吗？", ["背景用白色"]);
+  if (a.$("#auto").checked) await a.click("#auto");
+  await reply03(a, "照这版做完", "start_full");
+  await a.finish("【待验收】\n成品\n核验 1：通过｜目标\n核验 2：通过｜已使用白色背景\n目的：演示\n标杆：同类\n检视：背景为白色\n局限：无");
+  await waitForUI(() => a.state().status === "待验收");
+  typeInto(a.$, '[data-confirm-check="0"]', "背景必须为黑色");
+  a.$('[data-confirm-check="0"]').dispatchEvent(new a.window.Event("change", { bubbles: true }));
+  await flush();
+  const saved = JSON.parse(JSON.stringify(a.state()));
+  const b = start(t, [saved]);
+  await b.click("#entry");
+  await flush();
+  assert.equal(b.requests.length, 0);
+  assert.equal(b.state().status, "需复核");
+  assert.equal(b.state().stale, true);
+  assert.equal(b.state().legacyUnbound || false, false);
+  assert.match(b.$("#staleRequirements").textContent, /标准已更新/);
+  assert.match(b.$("#confirmedCompare").textContent, /背景必须为黑色|尚未核验/);
+  assert.doesNotMatch(b.$("#confirmedCompare").textContent, /已使用白色背景/);
+  assert.ok(b.$("#previousRecord").textContent.includes("旧自检通过"));
+  await b.click("#reaudit");
+  await waitForUI(() => b.requests.length === 1);
+  assert.match(b.requests[0], /已确认样例标准（第 1 版）：背景必须为黑色/);
+});
+
+async function sendRetest(a,text) {
+  typeInto(a.$,"#reply textarea",text);
+  await a.click("#send");
+  await flush();
+}
+async function finishRetest(a) {
+  const aj=a.state().trial.autoJudge;
+  const text=JSON.stringify({candidateRev:aj.candidateRev,intent:"start_full",
+    quote:aj.input,changes:[],limits:[],reason:"同意"})+"\n"+aj.receipt;
+  await a.emit({type:"turn/start"});
+  await a.emit({type:"tool/call",data:{name:"cua_run_code"}});
+  await a.emit({type:"tool/result",data:{}});
+  await a.emit({type:"assistant/message",data:{message:{content:[{type:"text",text}]}}});
+  await a.emit({type:"turn/end",data:{reason:"stop"}});
+  await flush();
+}
+
+test("复验03-A 后台判读只用原任务设置并保留前台草稿", async t=>{
+  const b={id:"other",title:"B任务",engine:"doubao",status:"待查看",cwd:"D:/b",
+    seq:0,log:[],preference:"B任务独有偏好XYZ",useProject:true,
+    desktopRuns:{doubao:{project:true,tag:"OD-fake"}}};
+  const a=start(t,[b]);
+  await a.click("#entry");
+  await a.click("#add");
+  typeInto(a.$,"#task","设计品牌海报");
+  a.$("#cwd").value="D:/a";
+  chooseEngine(a.$,"doubao");
+  await a.click("#send");
+  const run=a.state().desktopRuns.doubao;
+  assert.equal(run.project,false);
+  await a.finish(sampleText("模拟",["保留理由"])+"\n"+run.receipt,"success","cua_run_code");
+  await sendRetest(a,"照这版做完");
+  await a.click('[data-id="other"]');
+  typeInto(a.$,"#reply textarea","B的未发送草稿");
+  await finishRetest(a);
+  assert.equal(a.state().trial.phase,"full");
+  assert.equal(a.state().desktopRuns.doubao.project,false);
+  assert.doesNotMatch(a.requests.at(-1),/B任务独有偏好XYZ|D:\/a/);
+  assert.equal(a.$("#reply textarea").value,"B的未发送草稿");
+});
+
+test("复验03-B 跨端手动判读重启后仍是零自动调用",async t=>{
+  const a=await openTrial(t);
+  chooseEngine(a.$,"doubao");
+  a.$("#manualDesktop").checked=true;
+  await sendRetest(a,"照这版做完");
+  const saved=a.state(), relay=saved.trial.judgeRelay;
+  const b=start(t,[saved]);
+  await b.click("#entry");
+  b.$("#trialJudgeReply").value=JSON.stringify({candidateRev:relay.candidateRev,
+    intent:"start_full",quote:relay.input,changes:[],limits:[],reason:"同意"})+"\n"+relay.receipt;
+  await b.click("#importTrialJudge");
+  assert.equal(b.requests.length,0);
+  assert.equal(b.state().manualDesktop,true);
+  assert.equal(b.state().status,"待转交");
+  assert.ok(b.$("#desktopPacket"));
+});
+
+test("复验03-C 首次切换桌面客户端不能要求找回不存在的会话",async t=>{
+  const a=await openTrial(t);
+  chooseEngine(a.$,"doubao");
+  assert.ok(!a.state().desktopRuns?.doubao);
+  await sendRetest(a,"照这版做完");
+  const msg=a.requests.at(-1);
+  assert.doesNotMatch(msg,/沿用原对话：检查当前窗口/);
+  assert.match(msg,/新建空白 AI 对话/);
+});
+
+test("复验03-D 纯文字正式包不夹带样例链接",async t=>{
+  const a=await openTrial(t,"采用这个样式吗？",["布局保留两列","参考 [示例](内部材料/原样.txt) 的字体"]);
+  chooseEngine(a.$,"doubao");
+  await sendRetest(a,"照这版做完");
+  await finishRetest(a);
+  assert.match(a.requests.at(-1),/布局保留两列/);
+  assert.doesNotMatch(a.requests.at(-1),/内部材料|原样\.txt/);
+});
+
+test("复验03-E 解释阶段收到的硬限制也必须生效",async t=>{
+  const a=await openTrial(t,"标题可以吗？");
+  const quote="为什么是这样？只用模拟数据";
+  a.learning.judges.push(JSON.stringify({candidateRev:a.state().trial.candidate.rev,
+    intent:"discuss",quote,changes:[],limits:["只用模拟数据"],reason:"演示用"}));
+  await sendRetest(a,quote);
+  await reply03(a,"按这版做完","start_full");
+  assert.ok(a.state().trial.confirmed.limits.includes("只用模拟数据"));
+  assert.match(a.requests.at(-1),/只用模拟数据/);
+});
+
+test("复验03-F 再次试做不能复活已经替换的标准",async t=>{
+  const a=await openTrial(t,"标题是否合适？",["标题居中"]);
+  await reply03(a,"把标题居中改为标题靠左，照这版做完","start_full",
+    [{op:"replace",targetId:a.state().trial.candidate.checkIds[0],text:"标题靠左",quote:"把标题居中改为标题靠左"}]);
+  assert.deepEqual(a.state().trial.confirmed.checks,["标题靠左"]);
+  await a.finish("【待决策】请确认其他内容");
+  await sendRetest(a,"回到试做");
+  await a.finish(sampleText("试做版",[]));
+  await reply03(a,"照这版做完","start_full");
+  assert.deepEqual(a.state().trial.confirmed.checks,["标题靠左"]);
+});
+
+test("复验03-G 样例二选一的简短肯定必须澄清",async t=>{
+  const a=await openTrial(t,"标题加粗还是变红？");
+  await reply03(a,"可以","start_full");
+  assert.equal(a.requests.length,1);
+  assert.equal(a.state().trial.reply.intent,"clarify");
+});
+
+test("首次桌面判读把编号写进目标对话，执行和下轮判读沿用，保留新草稿", async t => {
+  const a = await openTrial(t);
+  chooseEngine(a.$, "doubao");
+  await sendRetest(a, "照这版做完");
+  const aj = a.state().trial.autoJudge;
+  assert.ok(aj.packet.includes(aj.tag));
+  typeInto(a.$, "#reply textarea", "下一轮再讨论字体");
+  await finishRetest(a);
+  const run = a.state().desktopRuns.doubao;
+  assert.equal(run.tag, aj.tag);
+  assert.notEqual(run.receipt, aj.receipt);
+  assert.match(a.requests.at(-1), /必须找回原对话/);
+  assert.ok(a.requests.at(-1).includes(aj.tag));
+  assert.equal(a.$("#reply textarea").value, "下一轮再讨论字体");
+  await a.finish("【待决策】是否保留其他内容？\n" + run.receipt, "success", "cua_run_code");
+  await sendRetest(a, "回到试做");
+  await a.finish(sampleText("第二版", []) + "\n" + a.state().desktopRuns.doubao.receipt, "success", "cua_run_code");
+  await sendRetest(a, "这版可以，做完吧");
+  assert.equal(a.state().trial.autoJudge.tag, aj.tag);
+  assert.match(a.requests.at(-1), /沿用原对话/);
+});
+
+test("纯文字手动接力清理路径，保留编号、正文和本地证据", async t => {
+  const a = await openTrial(t, "这版可以吗？", [
+    "沿用 [示例](内部资料/合同(样例).pdf) 的字体",
+    "参考 D:\\私有项目\\演示 1.png，保留两栏",
+    "参考 附件目录/材料.csv，表头加粗",
+  ]);
+  chooseEngine(a.$, "doubao");
+  a.$("#manualDesktop").checked = true;
+  await sendRetest(a, "照这版做完");
+  const r = a.state().trial.judgeRelay;
+  assert.doesNotMatch(r.packet, /内部资料|私有项目|附件目录/);
+  a.$("#trialJudgeReply").value = JSON.stringify({ candidateRev:r.candidateRev,
+    intent:"start_full", quote:r.input, changes:[], limits:[], reason:"同意" }) + "\n" + r.receipt;
+  await a.click("#importTrialJudge");
+  const packet = a.$("#desktopPacket").value;
+  assert.doesNotMatch(packet, /内部资料|私有项目|附件目录|材料\.csv|演示 1/);
+  assert.match(packet, /2\. .*示例 的字体/);
+  assert.match(packet, /3\. .*保留两栏/);
+  assert.match(packet, /4\. .*表头加粗/);
+  assert.match(a.state().trial.confirmed.checks[0], /内部资料/);
+  assert.equal(a.requests.length, 1);
+});
+
+test("暂停和澄清携带的限制跨轮生效，短回复只认可局部时不启动", async t => {
+  const a = await openTrial(t, "这个标题可以吗？");
+  await reply03(a, "可以", "start_full");
+  assert.equal(a.state().trial.phase, "trial");
+  assert.equal(a.state().trial.reply.intent, "clarify");
+  for (const [intent, quote, limit] of [
+    ["pause","暂停一下，禁止上传","禁止上传"],
+    ["clarify","只用模拟数据，是否继续稍后再说","只用模拟数据"],
+  ]) {
+    a.learning.judges.push(JSON.stringify({candidateRev:a.state().trial.candidate.rev,
+      intent, quote, limits:[limit], changes:[], reason:"收到"}));
+    await sendRetest(a, quote);
+  }
+  assert.equal(a.requests.length, 1);
+  await reply03(a, "照这版做完", "start_full");
+  assert.deepEqual(a.state().trial.confirmed.limits, ["禁止上传","只用模拟数据"]);
+});
+
+test("回到试做后模型重复旧标准也不能恢复已删除的要求", async t => {
+  const a = await openTrial(t, "继续吗？", ["标题居中","保留品牌名"]);
+  await reply03(a,"照这版做完","start_full");
+  const keptId = a.state().trial.confirmed.checkIds[1];
+  await a.finish("【待决策】请确认细节");
+  await a.click('[data-del-confirm="0"]');
+  await sendRetest(a,"回到试做");
+  await a.finish(sampleText("第二版", ["标题居中","使用短句"]));
+  assert.deepEqual(a.state().trial.candidate.checks, ["保留品牌名","使用短句"]);
+  assert.equal(a.state().trial.candidate.checkIds[0], keptId);
+});
+
+test("纯文字模式不把必交文件变成文字交付，允许先试做", async t => {
+  const a = start(t);
+  await a.click("#entry");
+  typeInto(a.$, "#task", "写简短说明");
+  chooseEngine(a.$, "doubao");
+  typeInto(a.$, "#criteria", "文件：内部目录/客户清单.csv");
+  changeSelect(a.$, "#startMode", "direct");
+  await a.click("#send");
+  assert.equal(a.requests.length, 0);
+  assert.match(a.$("#err").textContent, /无法交付指定文件/);
+  changeSelect(a.$, "#startMode", "demo");
+  await a.click("#send");
+  assert.doesNotMatch(a.requests[0], /内部目录|客户清单/);
+  const run = a.state().desktopRuns.doubao;
+  await a.finish(sampleText("本轮示例") + "\n" + run.receipt, "success", "cua_run_code");
+  await sendRetest(a, "照这版做完");
+  await finishRetest(a);
+  assert.equal(a.requests.length, 2);
+  assert.equal(a.state().trial.phase, "trial");
+  assert.match(a.state().trial.judgeError, /无法交付指定文件/);
+  assert.equal(a.state().criteria, "文件：内部目录/客户清单.csv");
 });
