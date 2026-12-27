@@ -5,7 +5,7 @@ import { JSDOM } from "jsdom";
 import { envelope, signals } from "./history.js";
 const source = readFileSync(new URL("./client.js", import.meta.url), "utf8");
 const flush = () => new Promise((r) => setTimeout(r, 15));
-function start(test, existing = [], learning) {
+function start(test, existing = [], learning, client = {}) {
   const { window: w } = new JSDOM("<body></body>", {
     url: "https://localhost",
     runScripts: "outside-only",
@@ -32,7 +32,7 @@ function start(test, existing = [], learning) {
     reviewGate = null;
   w.__ModuleLoader__ = {
     load(m) {
-      m.factory().apply({
+      m.factory(client.require).apply({
         effect(f) {
           dispose = f();
         },
@@ -144,6 +144,7 @@ function start(test, existing = [], learning) {
                 : { ok: false, error: { code: "workspace-file/not-found" } },
           },
         },
+        ...client.context,
       });
     },
   };
@@ -2877,4 +2878,329 @@ test("纯文字模式不把必交文件变成文字交付，允许先试做", as
   assert.equal(a.state().trial.phase, "trial");
   assert.match(a.state().trial.judgeError, /无法交付指定文件/);
   assert.equal(a.state().criteria, "文件：内部目录/客户清单.csv");
+});
+
+// The workbench can run in a Harness panel or as a dialog on older clients.
+function workspaceClient() {
+  const rows = [
+    { workspaceId: "alpha", title: "文档", path: "D:/a", sessionIds: ["chat"] },
+    { workspaceId: "beta", title: "文档", path: "D:/b", sessionIds: ["other"] },
+  ];
+  const byId = {
+    chat: { id: "chat", retainedBy: { mainView: 1 }, cwd: "D:/before", projectionValues: { workingDirectory: "D:/a" } },
+    other: { id: "other", cwd: "D:/b" },
+  };
+  const created = [], opened = [];
+  const context = {
+    get: key => key === "workspaces" ? { list: { getSnapshot: () => ({ items: rows }) } } : undefined,
+    sessions: {
+      list: { getSnapshot: () => ({ byId, current: "other" }) },
+      create: async opts => { created.push({ ...opts }); return "work"; },
+    },
+    uiWorkspace: {
+      openSession: id => { opened.push(id); },
+      pickDirectory: async () => "D:/chosen",
+    },
+  };
+  return { context, rows, byId, created, opened };
+}
+function priorTask(id, props = {}) {
+  return { id, title: "任务 " + id, status: "待查看", log: [], engine: "harness", time: Date.now(), seq: 0, ...props };
+}
+
+test("首屏只需写目标，点击示例、切换起步方式和补充要求都不自动执行", async t => {
+  const { $, click, requests } = start(t);
+  await click("#entry");
+  assert.ok($("#rail").hidden);
+  assert.ok($("#requirements").hidden && $("#folder").hidden && !$("#settings").open);
+  assert.equal($("#task").getRootNode().activeElement, $("#task"));
+  await click("#send");
+  assert.equal($("#task").getAttribute("aria-invalid"), "true");
+  for (const [i, mode] of ["direct", "demo", "brief"].entries()) {
+    typeInto($, "#task", "");
+    await click('[data-example="' + i + '"]');
+    assert.ok($("#task").value);
+    assert.equal($("#startMode").value, mode);
+    assert.equal($('#startChoices [aria-pressed=true]').dataset.start, mode);
+  }
+  await click('[data-start="direct"]');
+  typeInto($, "#task", "不要直接做完，先给我看个小样");
+  assert.match($("#startReason").textContent, /不一致/);
+  await click("#autoStart");
+  assert.equal($("#startMode").value, "demo");
+  await click("#requirementsToggle");
+  typeInto($, "#criteria", "文件：报告.pdf");
+  await click("#requirementsToggle");
+  assert.equal($("#requirementsToggle").getAttribute("aria-expanded"), "false");
+  assert.match($("#requirementsToggle").textContent, /已加要求/);
+  assert.equal(requests.length, 0);
+});
+
+test("按当前会话的实际目录选中工作区，提交时用 ID 新建，任务仍可打开原会话", async t => {
+  const client = workspaceClient();
+  // Matching folders alone cannot identify a workspace.
+  client.rows.unshift({ workspaceId: "mirror", path: "D:/a", sessionIds: [] });
+  const { $, click, requests, state } = start(t, [], null, client);
+  await click("#entry");
+  assert.equal($("#cwd").value, "D:/a");
+  assert.equal($("#workspaceSelect").value, "alpha");
+  await click("#dirToggle");
+  changeSelect($, "#workspaceSelect", "beta");
+  assert.equal($("#cwd").value, "D:/b");
+  assert.match($("#dirToggle").title, /D:\/b/);
+  typeInto($, "#task", "总结这个项目的说明");
+  await click("#send");
+  assert.deepEqual(client.created, [{ workspaceId: "beta" }]);
+  assert.equal(state().cwd, "D:/b");
+  assert.equal(requests.length, 1);
+  await click("#open");
+  assert.deepEqual(client.opened, ["work"]);
+  assert.equal($("#board").open, false);
+});
+
+test("Harness 目录选择器支持取消和手填覆盖，异步结果不会覆盖更新后的路径", async t => {
+  const client = workspaceClient();
+  const { click, $ } = start(t, [], null, client);
+  await click("#entry");
+  await click("#dirToggle");
+  client.context.uiWorkspace.pickDirectory = async () => null;
+  await click("#browse");
+  assert.equal($("#cwd").value, "D:/a");
+  let resolve;
+  client.context.uiWorkspace.pickDirectory = () => new Promise(r => { resolve = r; });
+  await click("#browse");
+  typeInto($, "#cwd", "D:/manual");
+  resolve("D:/stale");
+  await flush();
+  assert.equal($("#cwd").value, "D:/manual");
+  client.context.uiWorkspace.pickDirectory = async () => "D:/chosen";
+  await click("#browse");
+  typeInto($, "#task", "D:/different\n整理文档");
+  await click("#send");
+  assert.deepEqual(client.created, [{ cwd: "D:/chosen" }]);
+});
+
+test("工作区被移动时不静默改目录，不发消息，可以重新选择后继续", async t => {
+  const client = workspaceClient();
+  const { click, $, requests } = start(t, [], null, client);
+  await click("#entry");
+  typeInto($, "#task", "整理文档");
+  client.rows[0].path = "D:/changed";
+  await click("#send");
+  assert.equal(client.created.length + requests.length, 0);
+  assert.match($("#err").textContent, /工作区已变更/);
+  assert.equal($("#folder").hidden, false);
+  assert.equal($("#draft").inert, false);
+  changeSelect($, "#workspaceSelect", "beta");
+  await click("#send");
+  assert.deepEqual(client.created, [{ workspaceId: "beta" }]);
+  assert.equal(requests.length, 1);
+});
+
+test("切换任务和会话保留原草稿、验收条件和手动选择，换目录需明确操作", async t => {
+  const client = workspaceClient();
+  const { $, click, requests } = start(t, [priorTask("previous")], null, client);
+  await click("#entry");
+  await click("#add");
+  typeInto($, "#task", "未完成的目标");
+  await click("#requirementsToggle");
+  typeInto($, "#criteria", "完整的交付清单");
+  await click('[data-start="brief"]');
+  await click('[data-id="previous"]');
+  typeInto($, "#reply textarea", "只属于上一项的意见");
+  client.byId.chat.retainedBy.mainView = 0;
+  await click("#add");
+  assert.equal($("#task").value, "未完成的目标");
+  assert.equal($("#criteria").value, "完整的交付清单");
+  assert.equal($("#startMode").value, "brief");
+  assert.equal($("#cwd").value, "D:/a");
+  assert.equal($("#folderContext").hidden, false);
+  await click("#folderContext button");
+  assert.equal($("#cwd").value, "D:/b");
+  assert.equal($("#workspaceSelect").value, "beta");
+  await click('[data-id="previous"]');
+  assert.equal($("#reply textarea").value, "只属于上一项的意见");
+  assert.equal(requests.length, 0);
+});
+
+test("任务列表按目标、目录和状态查询，窄屏抽屉可用 Escape 收起", async t => {
+  const { $, click, window: w } = start(t, [
+    priorTask("done", { title: "写一份周报", done: true, status: "已验收" }),
+    priorTask("live", { title: "访谈复盘", running: true, status: "进行中", cwd: "D:/Research" }),
+    priorTask("waiting", { title: "看一下进度", native: true, running: true, status: "待决策" }),
+  ]);
+  await click("#entry");
+  assert.match($("#entry").textContent, /1/);
+  assert.match($("#open").textContent, /会话处理/);
+  assert.ok($("#reply").hidden);
+  await click("#railToggle");
+  assert.ok($("#workspace").inert);
+  typeInto($, "#search", "research");
+  assert.equal($("#list").childElementCount, 1);
+  assert.ok($('[data-id="live"]'));
+  await click('[data-filter="已验收"]');
+  assert.match($("#list").textContent, /没找到/);
+  typeInto($, "#search", "周报");
+  assert.ok($('[data-id="done"]'));
+  $("#search").dispatchEvent(new w.KeyboardEvent("keydown", { key:"Escape", bubbles:true }));
+  assert.equal($("#workspace").inert, false);
+  await click('[data-filter="等我处理"]');
+  typeInto($, "#search", "");
+  assert.ok($('[data-id="waiting"]'));
+  assert.equal($("#list").childElementCount, 1);
+});
+
+test("Ctrl + Enter 只在输入完成后提交，试做期间不提前问用户，标准可按需展开", async t => {
+  const { click, $, window: w, requests, finish } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "设计一套海报");
+  const send = isComposing => $("#task").dispatchEvent(new w.KeyboardEvent("keydown", {
+    key: "Enter", ctrlKey: true, bubbles: true, isComposing,
+  }));
+  send(true);
+  await flush();
+  assert.equal(requests.length, 0);
+  send(false);
+  await flush();
+  assert.equal(requests.length, 1);
+  assert.equal($("#trialCard"), null);
+  assert.doesNotMatch($("#body").textContent, /等你看样/);
+  await finish(sampleText("试做一张", ["蓝色背景"]));
+  await waitForUI(() => $('[data-check="0"]'));
+  assert.ok(!$("#editTrial").open);
+  await click("#editTrial summary");
+  await click("#trialAddCheck");
+  assert.ok($("#editTrial").open && $('[data-check="1"]'));
+  assert.equal(requests.length, 1);
+});
+
+test("收起设置仍显示桌面操作、外发与 Codex 权限，恢复 Harness 时清除提示", async t => {
+  const { $, click, requests } = start(t);
+  await click("#entry");
+  chooseEngine($, "codex");
+  assert.match($("#sendNotice").textContent, /修改工作区/);
+  await click('[data-mode="read"]');
+  assert.match($("#sendNotice").textContent, /只读模式/);
+  chooseEngine($, "workbuddy");
+  assert.match($("#sendNotice").textContent, /占用前台/);
+  await click("#manualDesktop");
+  assert.match($("#sendNotice").textContent, /复制到/);
+  chooseEngine($, "harness");
+  assert.equal($("#sendNotice").textContent, "");
+  assert.equal(requests.length, 0);
+});
+
+test("Harness 原生入口、侧栏计数、会话返回和 /decide 使用同一个工作台", async t => {
+  const client = workspaceClient();
+  const entries = new Map(), command = new Map(), disposers = [];
+  // Mount just the panel ref. Real rendering belongs to the desktop shell.
+  const React = {
+    createElement: (tag, props, ...children) => ({ tag, props, children }),
+    useSyncExternalStore: (_subscribe, read) => read(),
+  };
+  client.require = id => id === "react" ? React : null;
+  Object.assign(client.context, {
+    inject(_keys, setup) { setup(this); },
+    slots: {
+      inject(_key, setup) { const release = setup(); disposers.push(release); return release; },
+      register(options, view) {
+        entries.set(options.name, { options, view });
+        return () => entries.delete(options.name);
+      },
+    },
+    commandUi: { register(c) { command.set(c.name, c); return () => command.delete(c.name); } },
+    layout: { selectPanel: () => {} },
+  });
+  const tasks = [priorTask("waiting"), priorTask("other", { status: "进行中", running: true })];
+  const { $, click, requests, window: w } = start(t, tasks, null, client);
+  const mount = w.document.createElement("div");
+  w.document.body.append(mount);
+  const ref = entries.get("main").view().props.ref;
+  client.context.layout.selectPanel = id => ref(id ? mount : null);
+  assert.ok($("#entry").hidden);
+  assert.equal(entries.get("sidebar.panellist").options.id, entries.get("main").options.key);
+  assert.equal(entries.get("sidebar.panellist.trailing").view({wide:true}).children[0], 1);
+  const back = entries.get("conversation.session.header.utilities").view;
+  assert.equal(back({ sessionId: "unrelated" }), null);
+  back({ sessionId: "other" }).props.onClick();
+  assert.ok($("#board").open);
+  assert.equal($("#taskHeading").textContent, "任务 other");
+  await click("#close");
+  assert.equal($("#board").open, false);
+  const ui = command.get("decide").ui;
+  assert.equal(ui.kind, "popupSelect");
+  const session = { sessionId: "other" };
+  const options = await ui.options(session);
+  assert.deepEqual(Array.from(options, x => x.id), ["linked", "new", "tasks"]);
+  ui.onSelect(options[1], session);
+  assert.ok($("#task"));
+  assert.equal($("#cwd").value, "D:/b");
+  assert.equal(client.created.length + requests.length, 0);
+  typeInto($, "#task", "继续写草稿");
+  await click("#close");
+  ui.onSelect(options[2], session);
+  assert.equal($("#railToggle").getAttribute("aria-expanded"), "true");
+  assert.equal($("#task").value, "继续写草稿");
+  await click("#railClose");
+  await click("#close");
+  disposers.at(-1)();
+  assert.equal(entries.size, 0);
+  assert.equal($("#entry").hidden, false);
+  await click("#entry");
+  assert.equal($("#board").open, true);
+});
+
+test("验收只有一个主操作，输入修改意见后不能误点通过", async t => {
+  const { click, $, finish, requests, state } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "计算 23 加 41");
+  await click("#send");
+  await finish("【待验收】结果是 64\n核验 1：通过｜23 + 41 = 64\n局限：无");
+  assert.equal($("#accept").hidden, false);
+  assert.equal($("#send").hidden, true);
+  typeInto($, "#reply textarea", "补充计算步骤");
+  assert.ok($("#accept").hidden && $("#accept").disabled);
+  assert.equal($("#send").textContent, "提交修改");
+  assert.equal($("#send").hidden, false);
+  typeInto($, "#reply textarea", "");
+  assert.equal($("#accept").hidden, false);
+  await click("#accept");
+  assert.equal(state().done, true);
+  assert.equal(requests.length, 1);
+});
+
+test("最新澄清比原样例问题优先，旧问题可展开回看", async t => {
+  const task = priorTask("work", {
+    rev: 1, status: "待决策", answer: sampleText("第一稿", ["标题简短"]),
+    trial: {
+      phase: "trial", kind: "demo", round: 1, syncedRev: 1,
+      candidate: { rev: 1, checks: ["标题简短"], checkIds: ["one"], question: "按这版做完吗？" },
+      reply: { intent: "clarify", text: "你希望修改标题还是整封邮件？" },
+    },
+  });
+  const { $, click } = start(t, [task]);
+  await click("#entry");
+  assert.match($("#trialReply").textContent, /标题还是整封邮件/);
+  assert.equal($("#trialReply").closest("details"), null);
+  assert.equal($("#trialQuestion").closest("details").id, "editTrial");
+  assert.equal($("#editTrial").open, false);
+  assert.match($("#reply textarea").placeholder, /追问/);
+});
+
+test("原生授权、提问分别显示，引导去原会话且准确清除角标", async t => {
+  const { click, $, emit, requests } = start(t);
+  await click("#entry");
+  typeInto($, "#task", "整理资料");
+  await click("#send");
+  await emit({ type: "approval/asked" });
+  assert.match($("#list").textContent, /等待授权/);
+  assert.match($("#entry").textContent, /1/);
+  await emit({ type: "approval/decided" });
+  assert.doesNotMatch($("#entry").textContent, /1/);
+  await emit({ type: "tool/call", data: { name: "ask_user_question" } });
+  assert.match($("#list").textContent, /等待回答/);
+  assert.ok($("#send").hidden && $("#reply").hidden);
+  await emit({ type: "tool/result", data: {} });
+  assert.ok(!$("#reply").hidden);
+  assert.equal(requests.length, 1);
 });
