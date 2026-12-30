@@ -146,7 +146,7 @@ window.__ModuleLoader__.load({
         }
         const read = () => JSON.parse(localStorage.getItem(key) || "[]");
         let items = read(),
-          current = items[0],
+          current = items.find(t=>!t.archivedAt),
           filter = "全部",
           busy = false;
         const save = () => {
@@ -1581,6 +1581,7 @@ window.__ModuleLoader__.load({
           };
         }
         function canCaptureTrialSample(t) {
+          if (t.archivedAt || !items.includes(t)) return false;
           if (
             !inTrial(t) ||
             !t.trial ||
@@ -2706,7 +2707,11 @@ window.__ModuleLoader__.load({
  #brand small{font-size:13px;font-weight:400}
  #close{margin-left:2px}#close svg{width:18px;height:18px}
  #open{font-size:13px;white-space:nowrap;flex:none}#open svg{margin-left:5px;width:14px}
- #experience{white-space:nowrap;flex:none}
+  #experience{white-space:nowrap;flex:none}
+  #taskActions{position:relative;flex:none;margin:0;padding:0;border:0;z-index:10}
+  #taskActions>summary{margin:0;padding:5px 10px;font-size:18px;line-height:1.3;border:1px solid var(--line);border-radius:8px;color:var(--ink);font-weight:600}
+  #taskActions>summary:after{display:none}#taskActions .taskActionMenu{position:absolute;right:0;top:calc(100% + 5px);display:grid;gap:4px;min-width:108px;padding:6px;background:var(--surface);border:1px solid var(--line);border-radius:9px;box-shadow:var(--shadow)}
+  #taskActions .taskActionMenu button{text-align:left;white-space:nowrap;border:0}#deleteTask{color:var(--warn)}
  #railToggle{display:none;position:relative}
  #railToggle[data-dot]::after{content:"";position:absolute;width:7px;height:7px;border-radius:100%;background:var(--accent-text);right:1px;top:1px}
  aside{padding:18px 12px 8px;width:clamp(256px,27%,304px);background:var(--rail);border-right:1px solid var(--line);flex:none}
@@ -2716,8 +2721,8 @@ window.__ModuleLoader__.load({
  #searchBox{position:relative;display:flex;align-items:center}
  #searchBox svg{position:absolute;left:11px;color:var(--muted);width:15px}
  #search{border-color:var(--line);font-size:13px;padding:7px 10px 7px 33px}
- nav{display:flex;align-items:center;justify-content:space-between;gap:2px;margin:12px 0}
- nav button{font-size:12px;border:0;background:none;padding:6px 7px;color:var(--muted);white-space:nowrap;border-radius:7px}
+ nav{display:flex;align-items:center;justify-content:space-between;gap:1px;flex-wrap:wrap;margin:12px 0}
+  nav button{font-size:12px;border:0;background:none;padding:6px 5px;color:var(--muted);white-space:nowrap;border-radius:7px}
  nav button.on,nav button.on:hover:not(:disabled){color:var(--accent-text);background:var(--tint);font-weight:600}
  #list,#detail{overflow:auto;overscroll-behavior:contain;flex:1;min-height:0}
  #list{padding:2px 2px 12px;margin:0 -2px}
@@ -3035,6 +3040,7 @@ window.__ModuleLoader__.load({
          <button class="quiet" id="addCompact" aria-label="新委派" title="新委派">${icon("plus")}<span>新委派</span></button>
          <button class="quiet" id="experience" title="工作经验" aria-label="工作经验">${icon("book")}<span>工作经验</span></button>
          <button id="open">查看会话</button>
+          <details id="taskActions" hidden><summary title="任务管理" aria-label="任务管理">···</summary><div class="taskActionMenu"><button id="archiveTask" type="button">归档</button><button id="restoreTask" type="button" hidden>恢复</button><button id="deleteTask" type="button">删除</button></div></details>
          <button id="close" title="关闭" aria-label="关闭" class="iconBtn">${icon("close")}</button>
        </header>
        <div id="detail"></div>
@@ -3569,7 +3575,7 @@ window.__ModuleLoader__.load({
         };
         const state = (t) => t.status || "已提交";
         const need = (t) =>
-          !t.done && (t.native || (
+          !t.archivedAt && !t.done && (t.native || (
             !checking.has(t) && !judging.has(t) && !t.trial?.autoJudge &&
             ["待决策", "受阻", "待验收", "待查看", "需复核", "待转交"].includes(state(t))
           ));
@@ -3581,10 +3587,10 @@ window.__ModuleLoader__.load({
             state(t)
           ];
         }
-        const queue = () =>
+        const queue = (archived = false) =>
           items
-            .slice()
-            .sort((a, b) => priority(a) - priority(b) || b.time - a.time);
+            .filter(t=>!!t.archivedAt===archived)
+            .sort((a, b) => archived ? b.archivedAt-a.archivedAt : priority(a) - priority(b) || b.time - a.time);
         const owned = new Set(),
           checking = new Map(),
           picks = new Map(),
@@ -3621,7 +3627,7 @@ window.__ModuleLoader__.load({
         }
         function deliverable(t) {
           return (
-            !t.done &&
+            !t.archivedAt && !t.done &&
             !t.running &&
             !t.native &&
             !t.error &&
@@ -3634,7 +3640,7 @@ window.__ModuleLoader__.load({
           return a?.path===b.path&&a.bytes===b.bytes&&JSON.stringify(a.version)===JSON.stringify(b.version)
         }
         function canRetry(t) {
-          return alive && owned.has(t) && t.managed && t.auto && !t.stopped &&
+          return alive && !t.archivedAt && owned.has(t) && t.managed && t.auto && !t.stopped &&
             !t.native && !t.changed && !t.reviewOnly && !t.error && !t.done &&
             !t.running && !t.sample && !inTrial(t) && !t.stale &&
             deliveryValid(t) &&
@@ -4959,7 +4965,7 @@ window.__ModuleLoader__.load({
           return displayText(first.length >= 6 ? first : line, true);
         }
         function stateStyle(t) {
-          return t.done ? "done" : need(t) ? "warn" : "active";
+          return t.archivedAt ? "done" : t.done ? "done" : need(t) ? "warn" : "active";
         }
         function sidebar() {
           const count = items.filter(need).length;
@@ -4970,7 +4976,7 @@ window.__ModuleLoader__.load({
           $("#railToggle").toggleAttribute("data-dot", count > 0);
           $("#railToggle").title = "我的任务 · " + count + " 项等你处理";
           const nav = $("nav");
-          const tabs = ["全部", "等我处理", "进行中", "已验收"];
+          const tabs = ["全部", "等我处理", "进行中", "已验收", "已归档"];
           const tabHtml = tabs.map(x =>
             '<button data-filter="' + x + '" aria-pressed="' + (filter === x) +
             '" class="' + (filter === x ? "on" : "") + '">' +
@@ -4980,9 +4986,9 @@ window.__ModuleLoader__.load({
             nav._last = tabHtml;
           }
           const search = $("#search").value.trim().toLowerCase();
-          const visible = queue().filter(t =>
+          const visible = queue(filter==="已归档").filter(t =>
             (!search || [t.title, t.cwd].some(s => s?.toLowerCase().includes(search))) &&
-            (filter === "全部" || (filter === "等我处理" ? need(t)
+            (filter === "全部" || filter === "已归档" || (filter === "等我处理" ? need(t)
               : filter === "进行中" ? !need(t) && !t.done : t.done)));
           const html = visible.map(t =>
             '<button data-id="' + esc(t.id) + '" aria-current="' + (t === current) +
@@ -5888,6 +5894,8 @@ window.__ModuleLoader__.load({
           sidebar();
           $("#err").textContent = "";
           $("#open").hidden = !t;
+          $("#taskActions").hidden = !t;
+          $("#taskActions").open = false;
           detail.classList.toggle("compose", !t);
           foot.hidden = !t;
           if (!t) {
@@ -5930,6 +5938,10 @@ window.__ModuleLoader__.load({
               $("#preference").oninput();
               $("#level").dispatchEvent(new Event("change", { bubbles: true }));
             }
+          } else if (t.archivedAt) {
+            foot.replaceChildren(); foot.hidden=true;
+            detail.innerHTML=`<div id="body"></div>`;
+            refresh();
           } else {
             detail.innerHTML =
               `<div id="body"></div><div class="moreInfo">
@@ -5974,6 +5986,7 @@ window.__ModuleLoader__.load({
           );
         }
         function statusLabel(t) {
+          if (t.archivedAt) return "已归档";
           if (t.done) return "已验收";
           if (t.native) return t.nativeKind === "approval" ? "等待授权" :
             t.nativeKind === "question" ? "等待回答" : "等你在会话处理";
@@ -6019,6 +6032,17 @@ window.__ModuleLoader__.load({
           sidebar();
           const t = current;
           if (!t) return;
+          updateTaskActions(t);
+          if (t.archivedAt) {
+            const body=$("#body");
+            if (body) {
+              const html='<div class="taskMeta"><em role="status" class="done">已归档</em><time>'+esc(clock(t.archivedAt))+'</time></div><h2 id="taskHeading">'+taskName(t)+'</h2><div class="note">此任务已归档。原会话和文件仍保留；恢复后可继续处理。</div>'+(t.answer?'<article>'+feedback(report(t).body,t.cwd)+'</article>':"")+(t.error?'<article>'+displayText(t.error)+'</article>':"")+'<details><summary>工作记录</summary>'+(t.log||[]).slice().reverse().map(x=>'<p><time>'+esc(clock(x.at))+'</time>　'+displayText(x.text)+'</p>').join("")+'</details>';
+              if(body._last!==html){body.innerHTML=html;body._last=html;}
+            }
+            $("#open").innerHTML="查看会话"+icon("open"); $("#open").classList.remove("solid");
+            foot.hidden=true;
+            return;
+          }
           const answer = t.native ? "" : t.error || t.answer || (t.running ? "" : "等待会话反馈…");
           const html =
             '<div class="taskMeta"><em role="status" class="' + stateStyle(t) + '">' +
@@ -6156,7 +6180,7 @@ window.__ModuleLoader__.load({
           t.log = t.log.slice(-80);
         }
         function processEvent(t, e) {
-          if (!e || e.seq <= t.seq) return false;
+          if (!e || t.archivedAt || e.seq <= t.seq) return false;
           const d = e.data || {},
             at = e.time || Date.now();
           const settle = (status) => {
@@ -6387,7 +6411,7 @@ window.__ModuleLoader__.load({
           }
         }
         async function watch(t) {
-          if (t.done || streams.has(t.id) || !alive) return;
+          if (t.archivedAt || !items.includes(t) || t.done || streams.has(t.id) || !alive) return;
           const ctl = new AbortController();
           streams.set(t.id, ctl);
           try {
@@ -6398,7 +6422,7 @@ window.__ModuleLoader__.load({
               },
               ctl.signal,
             )) {
-              if (t.done || !alive) break;
+              if (ctl.signal.aborted || t.archivedAt || !items.includes(t) || t.done || !alive) break;
               if (t.error?.startsWith("同步中断")) {
                 t.error = "";
                 refresh();
@@ -6429,6 +6453,7 @@ window.__ModuleLoader__.load({
                   canCaptureTrialSample(t)
                 )
                   await syncTrialSample(t);
+                if (ctl.signal.aborted || t.archivedAt || !items.includes(t)) break;
                 if (!t.running && !t.native && !t.error && owned.has(t) && !inTrial(t)) {
                   collectHabit(t);
                   if (t === current) {
@@ -6455,8 +6480,8 @@ window.__ModuleLoader__.load({
               refresh();
             }
           } finally {
-            streams.delete(t.id);
-            if (!ctl.signal.aborted && alive && !t.done)
+            if (streams.get(t.id) === ctl) streams.delete(t.id);
+            if (!ctl.signal.aborted && alive && !t.done && !t.archivedAt && items.includes(t))
               setTimeout(() => watch(t), 8000);
           }
         }
@@ -6832,6 +6857,7 @@ window.__ModuleLoader__.load({
         }
         async function act(id) {
           let t = current;
+          if (t?.archivedAt) return;
           if (id === "stop" && t && judges.has(t)) {
             t.stopped = true;
             judges.get(t).abort();
@@ -7256,6 +7282,7 @@ window.__ModuleLoader__.load({
           const linked = target?.id && items.find(t => t.id === target.id);
           if (target?.list) {
             filter = "全部";
+            if(current?.archivedAt && !busy) show(queue()[0]);
             $("#search").value = "";
             refresh();
             if (dialog.clientWidth <= 810) toggleList(true);
@@ -7267,11 +7294,11 @@ window.__ModuleLoader__.load({
             return;
           }
           if (linked && !busy) {
-            filter = "全部";
+            filter = linked.archivedAt ? "已归档" : "全部";
             $("#search").value = "";
             if (current !== linked) show(linked);
           } else if (
-            current && !need(current) && items.some(need) &&
+            current && !current.archivedAt && !need(current) && items.some(need) &&
             !$("#reply textarea")?.value && !$("#images")?.files.length && !busy
           ) {
             filter = "全部";
@@ -7295,6 +7322,7 @@ window.__ModuleLoader__.load({
         }
         function openComposer(sessionId) {
           if (busy) return;
+          if (filter==="已归档") { filter="全部"; sidebar(); }
           toggleList(false);
           if (current || $("#task")?.source || $("#draft")?.dataset.recovery) show(null, null, sessionId);
           else $("#draft")?.syncDirectory(sessionId);
@@ -7327,11 +7355,50 @@ window.__ModuleLoader__.load({
           if (dialog.clientWidth > 810 && $("main").hasAttribute("data-list")) toggleList(false);
         });
         resize?.observe(dialog);
+        function taskLocked(t) {
+          return busy || t.running || t.native || t.wait || t.command || checking.has(t) || judging.has(t) || judges.has(t) || waiting.has(t) || t.trial?.autoJudge || t.trial?.judgeRelay;
+        }
+        function updateTaskActions(t) {
+          const locked=!!taskLocked(t), archived=!!t.archivedAt;
+          $("#archiveTask").hidden=archived;
+          $("#restoreTask").hidden=!archived;
+          $("#archiveTask").disabled=$("#deleteTask").disabled=locked;
+          $("#restoreTask").disabled=busy;
+          $("#archiveTask").title=$("#deleteTask").title=locked?"执行中或有待处理的接力/授权，结束后再管理":"";
+        }
+        function detachTask(t) {
+          owned.delete(t); const stream=streams.get(t.id); if(stream){stream.abort(); streams.delete(t.id);}
+        }
+        function manageTask(action) {
+          const t=current;
+          if (!t || (action==="restore" ? busy || !t.archivedAt : taskLocked(t))) return;
+          if (action==="delete" && !window.confirm("删除这项委派记录？此操作不可撤销，原 Harness/Codex 会话和项目文件仍保留。")) return;
+          const before=items, old=t.archivedAt;
+          if (action==="archive") t.archivedAt=Date.now();
+          else if(action==="restore") delete t.archivedAt;
+          else if(action==="delete") items=items.filter(x=>x!==t);
+          else return;
+          if (!save()) {items=before; if(old) t.archivedAt=old; else delete t.archivedAt; return;}
+          $("#taskActions").open=false;
+          if(action==="restore") {
+            filter="全部"; show(t); watch(t);
+            if(deliverable(t)) void audit(t);
+          } else {
+            detachTask(t);
+            show(queue(filter==="已归档").find(need) || queue(filter==="已归档")[0]);
+            if(action==="delete"){drafts.delete(t); picks.delete(t); cancelConfirmDrafts(t);}
+          }
+        }
+        $("#archiveTask").onclick=()=>manageTask("archive");
+        $("#restoreTask").onclick=()=>manageTask("restore");
+        $("#deleteTask").onclick=()=>manageTask("delete");
         $("#search").oninput = sidebar;
         $("nav").onclick = (e) => {
           const button = e.target.closest("[data-filter]");
           if (button) {
             filter = button.dataset.filter;
+            if (current && !!current.archivedAt !== (filter==="已归档") && !busy) show(queue(filter==="已归档")[0]);
+            else if (!current && filter==="已归档" && !busy && queue(true).length) show(queue(true)[0]);
             sidebar();
             $('nav button.on').focus({ preventScroll: true });
           }
@@ -7352,6 +7419,7 @@ window.__ModuleLoader__.load({
         show(queue().find(need) || current);
         installPanel();
         items.forEach((t) => {
+          if (t.archivedAt) return;
           if (inTrial(t) && t.trial?.autoJudge) {
             const aj = t.trial.autoJudge;
             aj.done = true;

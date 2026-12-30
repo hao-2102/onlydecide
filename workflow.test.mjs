@@ -50,6 +50,7 @@ function start(test, existing = [], learning, client = {}) {
               };
             },
             async *follow({ address }) {
+              client.onFollow?.(address.sessionId);
               if (address.sessionId.startsWith("learn-")) {
                 if (learning.hold) await new Promise((r) => (learning.release = r));
                 const text = learning.judges
@@ -3296,4 +3297,86 @@ test("missing project principle evidence cannot be accepted even when the main g
   assert.notEqual(a.state().status,"待验收");
   assert.ok(!a.state().done);
   assert.ok(a.$("#accept")?.hidden ?? true);
+});
+
+test("task archive hides it from active list and pending count, preserves data and restores without submission", async t=>{
+  const calls=[];
+  const original=priorTask("archive-me",{title:"需要核对的任务",status:"受阻",answer:"已有成果",orders:["保留决定"],log:[{at:Date.now(),text:"已有日志"}]});
+  const a=start(t,[original],undefined,{onFollow:id=>calls.push(id)});
+  const {click,$,window:w,state,requests}=a;
+  await click("#entry");
+  assert.equal($("#archiveTask").disabled,false);
+  await click("#archiveTask");
+  assert.ok(state().archivedAt);
+  assert.equal(state().status,"受阻");
+  assert.deepEqual(state().orders,["保留决定"]);
+  assert.equal($('[data-id="archive-me"]'),null);
+  assert.doesNotMatch($("#entry").textContent,/· 1/);
+  await click('[data-filter="已归档"]');
+  assert.ok($('[data-id="archive-me"]'));
+  assert.match($("#body").textContent,/已有成果|已有日志/);
+  assert.equal($("footer").hidden,true);
+  assert.ok($("#restoreTask")&&!$("#restoreTask").hidden);
+  await click("#restoreTask");
+  assert.equal(state().archivedAt,undefined);
+  assert.equal(state().status,"受阻");
+  assert.ok($('[data-id="archive-me"]'));
+  assert.equal(requests.length,0);
+  assert.equal(calls.filter(x=>x==="archive-me").length,2);
+});
+test("archived tasks are ignored on reload; archived filter and search still work",async t=>{
+  const calls=[];
+  const a=start(t,[
+    priorTask("old",{archivedAt:Date.now(),status:"待验收",title:"历史报价",answer:"完整交付"}),
+    priorTask("active",{done:true,title:"当前任务"})
+  ],undefined,{onFollow:id=>calls.push(id)});
+  await a.click("#entry");
+  assert.equal(a.$('[data-id="old"]'),null);
+  assert.equal(calls.length,0);
+  await a.click('[data-filter="已归档"]');
+  assert.ok(a.$('[data-id="old"]'));
+  typeInto(a.$,"#search","不存在");
+  assert.equal(a.$('[data-id="old"]'),null);
+  typeInto(a.$,"#search","报价");
+  assert.ok(a.$('[data-id="old"]'));
+  assert.equal(a.requests.length,0);
+  assert.equal(a.reviews.length,0);
+});
+test("deleting a delegation requires confirmation and never calls the host or deletes the source",async t=>{
+  const a=start(t,[priorTask("delete-me",{status:"受阻"})]);
+  await a.click("#entry");
+  let warning="";
+  a.window.confirm=txt=>{warning=txt;return false;};
+  await a.click("#deleteTask");
+  assert.equal(a.state().id,"delete-me");
+  assert.match(warning,/原 Harness\/Codex 会话和项目文件仍保留/);
+  a.window.confirm=()=>true;
+  await a.click("#deleteTask");
+  assert.deepEqual(JSON.parse(a.window.localStorage["only-decide.v1"]),[]);
+  assert.equal(a.requests.length,0);
+  assert.ok(a.$("#task"));
+});
+test("active and awaiting-native tasks cannot be archived or deleted",async t=>{
+  for(const props of [{running:true,status:"进行中"},{native:true,status:"待决策"},{wait:"pending",status:"受阻"}]){
+    const a=start(t,[priorTask("running",props)]);
+    await a.click("#entry");
+    assert.ok(a.$("#archiveTask").disabled);
+    assert.ok(a.$("#deleteTask").disabled);
+    await a.click("#archiveTask");
+    await a.click("#deleteTask");
+    assert.equal(a.state().archivedAt,undefined);
+  }
+});
+test("failed archive or delete save keeps the current task intact",async t=>{
+  const a=start(t,[priorTask("save-me",{status:"受阻"})]);
+  await a.click("#entry");
+  Object.defineProperty(a.window.Storage.prototype,"setItem",{configurable:true,value(){throw Error("quota");}});
+  await a.click("#archiveTask");
+  assert.equal(a.state().archivedAt,undefined);
+  assert.ok(a.$('[data-id="save-me"]'));
+  a.window.confirm=()=>true;
+  await a.click("#deleteTask");
+  assert.equal(a.state().id,"save-me");
+  assert.ok(a.$('[data-id="save-me"]'));
+  assert.match(a.$("#err").textContent,/空间不足/);
 });

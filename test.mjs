@@ -339,3 +339,10 @@ test("scan reuses the listed catalog and reads a thread in one page",async ()=>{
   await batch(rpc,{action:"list"},undefined,fresh);
   assert.equal(listCalls,2,"刷新列表必须重读");
 });
+
+
+test("archived task ignores late session events",()=>{
+  const task={archivedAt:1,seq:5,status:"受阻",log:[]};
+  assert.equal(event(task,{seq:6,type:"turn/start"}),false);
+  assert.equal(task.seq,5);assert.equal(task.status,"受阻");
+});
