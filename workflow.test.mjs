@@ -3204,3 +3204,96 @@ test("原生授权、提问分别显示，引导去原会话且准确清除角�
   assert.ok(!$("#reply").hidden);
   assert.equal(requests.length, 1);
 });
+
+test("project rules require explicit scope and reason, then stay disabled until enabled", async t=>{
+  const {click,$,window:w}=start(t);
+  await click("#entry"); await click("#experience");
+  await click('[data-exp="addRule"]');
+  $("#ruleEditor [name=kind]").value="principle";
+  $("#ruleEditor [name=rule]").value="重要承诺以前先核实";
+  $("#ruleEditor [name=test]").value="核对实际状态";
+  await click('[data-exp="saveRule"]');
+  assert.match($("#experienceStatus").textContent,/工作目录/);
+  $("#ruleEditor [name=cwd]").value="D:/work";
+  await click('[data-exp="saveRule"]');
+  assert.match($("#experienceStatus").textContent,/取舍理由/);
+  $("#ruleEditor [name=reason]").value="防止不兑现承诺";
+  $("#ruleEditor [name=priority]").value="high";
+  await click('[data-exp="saveRule"]');
+  const get=()=>JSON.parse(w.localStorage["only-decide.v1.experience.1"]).rules[0];
+  assert.equal(get().enabled,false);
+  assert.equal(get().kind,"principle");
+  assert.equal(get().priority,"high");
+  await click('[data-exp="toggle"]');
+  assert.equal(get().enabled,true);
+});
+
+async function projectPolicy(t, dir) {
+  const a=start(t);
+  const {click,$}=a;
+  await click("#entry"); await click("#experience");
+  for(const r of [
+    {kind:"goal",rule:"每周降低错误承诺率",test:"抽查原始订单"},
+    {kind:"principle",rule:"尚未核实的状态不能变为确定承诺",reason:"保护客户信任",test:"核对当前状态和依据",priority:"high"},
+    {kind:"standard",rule:"普通交付保留来源",test:"检查来源"},
+  ]) {
+    await click('[data-exp="addRule"]');
+    for(const [k,v] of Object.entries(r)) $("#ruleEditor [name="+k+"]").value=v;
+    if(r.kind!=="standard") $("#ruleEditor [name=cwd]").value="D:/work";
+    await click('[data-exp="saveRule"]');
+    await click('[data-exp="toggle"]');
+  }
+  await click("#expClose");
+  $("#cwd").value=dir; $("#cwd").onchange();
+  $("#task").value="分析订单记录，直接做完";
+  changeSelect($,"#startMode","direct");
+  changeSelect($,"#level","深入");
+  chooseEngine($,"codex");
+  await click("#send");
+  return a;
+}
+test("matching project principles become an evidence row, goals remain directional and old standards work",async t=>{
+  const a=await projectPolicy(t,"d:\\WORK\\");
+  assert.equal(a.state().standards.length,3);
+  assert.match(JSON.stringify(a.requests[0]),/项目原则/);
+  assert.match(JSON.stringify(a.requests[0]),/每周降低错误承诺率/);
+  assert.match(JSON.stringify(a.requests[0]),/未运行的检查不得写通过/);
+  const rows=a.state().delivery.rows;
+  assert.ok(rows.some(r=>r.id.startsWith("policy-")&&r.text.includes("保护客户信任")));
+  assert.ok(!rows.some(r=>r.text.includes("每周降低错误承诺率")));
+});
+test("project policies never cross workspace boundary; ordinary experiences still match",async t=>{
+  const a=await projectPolicy(t,"D:/other");
+  assert.equal(a.state().standards.length,1);
+  assert.match(JSON.stringify(a.requests[0]),/普通交付保留来源/);
+  assert.doesNotMatch(JSON.stringify(a.requests[0]),/每周降低错误承诺率|保护客户信任/);
+  assert.ok(!a.state().delivery.rows.some(r=>r.id.startsWith("policy-")));
+});
+test("editing a policy during execution cannot change the frozen evidence and independent review",async t=>{
+  const a=await projectPolicy(t,"D:/work"), {click,$,state,finish,reviews,window:w}=a;
+  const before=JSON.stringify(state().delivery);
+  await click("#experience");
+  const rules=JSON.parse(w.localStorage["only-decide.v1.experience.1"]).rules;
+  const id=rules.find(r=>r.kind==="principle").id;
+  await click('[data-ref="'+id+'"] [data-exp="editRule"]');
+  $("#ruleEditor [name=rule]").value="新规则只用于后续派发";
+  await click('[data-exp="saveRule"]');
+  await click("#expClose");
+  assert.equal(JSON.stringify(state().delivery),before);
+  const rows=state().delivery.rows;
+  await finish("【待验收】完成\n"+rows.map(r=>"核验 "+r.n+"：通过｜实际检查").join("\n")+"\n目的：内部核对\n标杆：已有规则\n检视：核对原记录\n局限：无");
+  await waitForUI(()=>reviews.length>0);
+  assert.match(reviews[0].text,/尚未核实的状态不能变为确定承诺/);
+  assert.doesNotMatch(reviews[0].text,/新规则只用于后续派发/);
+  assert.ok(!state().done);
+});
+
+test("missing project principle evidence cannot be accepted even when the main goal is reported done",async t=>{
+  const a=await projectPolicy(t,"D:/work");
+  const policy=a.state().delivery.rows.find(r=>r.id.startsWith("policy-"));
+  assert.ok(policy);
+  await a.finish("【待验收】完成\n核验 1：通过｜结果已整理\n目的：内部分析\n标杆：现有要求\n检视：查看结果\n局限：无");
+  assert.notEqual(a.state().status,"待验收");
+  assert.ok(!a.state().done);
+  assert.ok(a.$("#accept")?.hidden ?? true);
+});
